@@ -45,9 +45,10 @@ console.log("\n★ 邀请页：认出应用内的浏览器");
   check("★ 显示群主是谁", plain(safari.text).includes("由 老王 创建"));
   check("有「复制完整邀请链接」按钮（没脚本时藏着）", /<button type="button" class="copy" id="copy" hidden>复制完整邀请链接<\/button>/.test(safari.text));
   check("加密群的提醒默认藏着，有密钥时由脚本显示", /<p class="e2e" id="e2e" hidden>/.test(safari.text));
-  // App 的「群组」页上是一个「加入群组」按钮，没有右上角的 ＋：说明要跟 App 里看得到的一致
-  check("★ 手动加入的说明指向「群组」页的「加入群组」", plain(safari.text).includes("打开「群组」，点「加入群组」"));
-  check("★ 不再提 App 里已经没有的右上角 ＋", !plain(safari.text).includes("右上角的 ＋") && !safari.text.includes("右上角 ＋"));
+  // 两个版本的 App 都要找得到：1.0 的「群组」页上直接摆着「加入群组」按钮，之后的版本收进了右上角的 ＋ 里。
+  // 说明以按钮的名字为准，＋ 只作为新版的补充 —— 只写「右上角的 ＋」的话，1.0 的人找不到
+  check("★ 手动加入的说明以「加入群组」这个名字为准", plain(safari.text).includes("「群组」页里点「加入群组」"));
+  check("★ 新版的入口也交代了：在右上角的 ＋ 里", plain(safari.text).includes("新版在右上角的 ＋ 里"));
   const csp = safari.headers.get("content-security-policy") ?? "";
   const scripts = [...safari.text.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
   const hash = (s) => `'sha256-${createHash("sha256").update(s, "utf8").digest("base64")}'`;

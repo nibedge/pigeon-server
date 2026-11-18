@@ -77,7 +77,7 @@ ${hint}<p class="eyebrow">群组邀请</p>
 <p class="meta">${owner}${people} 人在接收这个通道的通知 · 还有 ${daysLeft} 天有效</p>
 <a class="open" id="open" href="pigeon://invite?c=${code}">用 Pigeon 打开</a>
 <div class="manual">
-  <p>打不开的话，复制完整的邀请链接，在 Pigeon 里打开「群组」，点「加入群组」，粘贴进去：</p>
+  <p>打不开的话，复制完整的邀请链接，在 Pigeon 的「群组」页里点「加入群组」（新版在右上角的 ＋ 里），粘贴进去：</p>
   <button type="button" class="copy" id="copy" hidden>复制完整邀请链接</button>
   <p class="copied" id="copied" role="status" aria-live="polite"></p>
   <p class="e2e" id="e2e" hidden>这个群的消息是端到端加密的，密钥只在完整链接里：请用复制的链接加入。只输邀请码的话，收到的消息会解不开。</p>
@@ -117,7 +117,7 @@ export const INVITE_SCRIPT = `
   button.hidden = false;
 
   function copied() {
-    status.textContent = "已复制。打开 Pigeon →「群组」→「加入群组」，粘贴即可。";
+    status.textContent = "已复制。打开 Pigeon →「群组」→「加入群组」（新版在右上角的 ＋ 里），粘贴即可。";
   }
   // 应用内的浏览器常常不给用剪贴板接口，退回老办法；再不行就把链接摆出来让人长按复制
   function fallback() {
