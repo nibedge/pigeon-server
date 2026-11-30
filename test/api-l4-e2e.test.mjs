@@ -1,6 +1,6 @@
 /**
  * 群与令牌（L4）端到端：真的 wrangler dev（workerd、本地 KV、真的限流绑定）加一个假的 APNs，
- * 看每台设备实际收到的 payload —— 发送令牌、换掉的地址、成员发消息、接收方各自的「紧急」授权与最低级别。
+ * 看每台设备实际收到的 payload —— 发送令牌、换掉的地址、群里发消息已停用（一律 403、不推）、接收方各自的「紧急」授权与最低级别。
  *
  *   node test/api-l4-e2e.test.mjs
  *
@@ -306,8 +306,8 @@ let nas;
   check("★ /push 批量里令牌和推送地址混着用：令牌那份带 from，地址那份不带", batch.result.status === 200 && batch.sent.filter((a) => a.payload.from === "NAS").length === 5 && batch.sent.filter((a) => a.payload.from === undefined).length === 5, batch.result.text);
   const bearer = await capture(() => call("POST", "/", { body: { body: "根路径" }, headers: { authorization: `Bearer ${nas.value}` } }));
   check("Authorization: Bearer 令牌", bearer.result.status === 200 && bearer.sent.every((a) => a.payload.from === "NAS"), bearer.result.text);
-  const spoof = await capture(() => call("POST", `/${gkey}`, { body: { body: "冒充", from: "老板", sender: "老板" } }));
-  check("★ from、sender 冒充不了", spoof.sent.length === 5 && spoof.sent.every((a) => a.payload.from === undefined && a.payload.sender === undefined));
+  const spoof = await capture(() => call("POST", `/${gkey}`, { body: { body: "冒充", from: "老板", sender: "老板", sender_id: O.id, reply_to: { message_id: "x", channel_id: gid, body: "被引用的话" } } }));
+  check("★ from、sender、sender_id、reply_to 冒充不了", spoof.sent.length === 5 && spoof.sent.every((a) => a.payload.from === undefined && a.payload.sender === undefined && a.payload.sender_id === undefined && a.payload.reply_to === undefined));
   check("★ 令牌当不了账号凭据", (await call("GET", `/account/${O.id}`, { secret: nas.value })).status === 401);
   const list = await O.as("GET", tokens);
   const view = list.json?.data?.tokens?.find((t) => t.id === nas.token.id);
@@ -410,36 +410,13 @@ console.log("\n★ 删掉的令牌、换掉的地址：410，并告诉群主（�
   check("令牌不受换地址影响", (await call("GET", `/${nas.value}/still`)).status === 200);
 }
 
-console.log("\n★ 成员在群里发消息");
-const post = (who, body) => capture(() => who.as("POST", `/account/${who.id}/channels/${gid}/messages`, body));
+console.log("\n★ 群里发消息已停用：群组只接收推送");
 {
-  const closed = await post(B, { body: "我到了" });
-  check("★ 群主没开：成员 → 403「群主没有开放成员发消息」，一台都没推", closed.result.status === 403 && closed.result.json?.message === "群主没有开放成员发消息" && closed.sent.length === 0, closed.result.text);
-  check("成员的通道视图里没有 member_send", (await B.as("GET", `/account/${B.id}`)).json?.data?.channels?.find((c) => c.id === gid)?.member_send === undefined);
-
-  const byOwner = await post(O, { body: "晚上八点开会", level: "timeSensitive" });
-  check("群主随时能发", byOwner.result.status === 200 && byOwner.result.json?.data?.delivered === 5, byOwner.result.text);
-  expectRings("★ 群主自己的两台静默收下，别人按各自的设置", byOwner.sent, [[O, "静默"], [A, "时效性"], [B, "时效性"], [C, "静默"]]);
-  check("sender = 老王、标题是他的名字", byOwner.sent.every((a) => a.payload.sender === "老王" && a.payload.aps.alert.title === "老王"));
-
-  check("成员开不了这个开关 → 403", (await B.as("PATCH", `/account/${B.id}/channels/${gid}`, { member_send: true })).status === 403);
-  await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { member_send: true });
-  check("★ 群主打开后，成员看得到 member_send", (await B.as("GET", `/account/${B.id}`)).json?.data?.channels?.find((c) => c.id === gid)?.member_send === true);
-
-  const said = await post(B, { body: "服务器我重启了", level: "timeSensitive" });
-  check("★ 成员发 → 200", said.result.status === 200 && typeof said.result.json?.data?.id === "string", said.result.text);
-  expectRings("★ 张三自己静默、群主两台和李四照响、王五免打扰静默", said.sent, [[O, "时效性"], [A, "时效性"], [B, "静默"], [C, "静默"]]);
-  check("sender = 张三，没带 from", said.sent.every((a) => a.payload.sender === "张三" && a.payload.from === undefined));
-  const titled = await post(B, { title: "收到", body: "我来处理" });
-  expectRings("普通级别：李四的最低级别把它压成静默", titled.sent, [[O, "普通"], [A, "静默"], [B, "静默"], [C, "静默"]]);
-  check("写了标题就用他的标题", titled.sent.every((a) => a.payload.aps.alert.title === "收到" && a.payload.sender === "张三"));
-  const echo = await post(A, { title: "收到", body: "我来处理" });
-  check("★ 另一个人发同一句不会被当成重复压掉", echo.result.status === 200 && echo.result.json?.data?.suppressed === undefined && echo.sent.length === 5 && echo.sent.every((a) => a.payload.sender === "李四"), echo.result.text);
-  check("★ 成员发不了紧急 → 400", (await post(B, { body: "x", level: "critical" })).result.status === 400);
-
-  await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { member_send: false });
-  const off = await post(B, { body: "还能发吗" });
-  check("★ 关掉之后成员又 → 403", off.result.status === 403 && off.sent.length === 0);
+  const retired = (r) => r.status === 403 && r.json?.message === "群组只接收推送，不能在群里发消息。" && r.json?.data?.reason === "group_messages_retired";
+  const byMember = await capture(() => B.as("POST", `/account/${B.id}/channels/${gid}/messages`, { body: "我到了" }));
+  const byOwner = await capture(() => O.as("POST", `/account/${O.id}/channels/${gid}/messages`, { body: "晚上八点开会" }));
+  check("★ 成员、群主往群里发 → 403 group_messages_retired，APNs 一条都没有", retired(byMember.result) && retired(byOwner.result) && byMember.sent.length === 0 && byOwner.sent.length === 0, `${byMember.result.text} ${byOwner.result.text}`);
+  check("★ 打开「允许成员发消息」→ 403，成员视图里也没有 member_send", retired(await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { member_send: true })) && (await B.as("GET", `/account/${B.id}`)).json?.data?.channels?.find((c) => c.id === gid)?.member_send === undefined);
 }
 
 console.log("\n★ 退群、删群");

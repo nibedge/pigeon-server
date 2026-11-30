@@ -20,7 +20,7 @@ import type { Account, Channel } from "./types";
  * 每个人拿到的那一版：
  * - asis   原样
  * - capped critical 降成时效性（没授权的人）
- * - quiet  静默（免打扰、低于最低级别，或者是发这条消息的人自己）
+ * - quiet  静默（免打扰、低于最低级别）
  */
 export type Tier = "asis" | "capped" | "quiet";
 
@@ -43,8 +43,6 @@ export function isCritical(level?: string): boolean {
 
 export interface TierContext {
   now: number;
-  /** 成员在群里发的消息：发消息的人自己的设备静默收下 —— 进历史，不必对着自己响一遍 */
-  senderId?: string;
 }
 
 /** 这个人能不能被这个通道的 critical 突破免打扰：自己建的通道能；加入的群要他自己允许过 */
@@ -62,7 +60,6 @@ export function tierFor(
   level: string | undefined,
   ctx: TierContext,
 ): Tier {
-  if (ctx.senderId !== undefined && account.id === ctx.senderId) return "quiet";
   const critical = isCritical(level);
   if (critical && allowsCritical(account, channel)) return "asis";
   if (isMuted(account, channel.id, ctx.now)) return "quiet";

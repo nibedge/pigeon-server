@@ -1,6 +1,6 @@
 /**
  * 群与令牌（L4）的端到端测试：发送令牌的增删改查与校验、令牌推送走到投递、限流绑定 RL_TOKEN 真的生效、
- * 换地址后旧地址 410、/s/{令牌} 网页、成员发消息的开关与权限、接收方偏好的读写。
+ * 换地址后旧地址 410、/s/{令牌} 网页、群里发消息已停用（一律 403 group_messages_retired）、接收方偏好的读写。
  *
  *   BASE=http://localhost:8799 node test/api-l4-tokens.test.mjs
  *
@@ -140,17 +140,22 @@ console.log("\n★ 停用、删除、换地址");
   check("/hook 旧地址 → 410", hookOld.status === 410, hookOld.text);
 }
 
-console.log("\n★ 成员发消息");
+console.log("\n★ 群里发消息已停用：群组只接收推送");
 {
-  const post = (who, body) => who.as("POST", `/account/${who.id}/channels/${gid}/messages`, body);
-  check("★ 默认关：成员 → 403", (await post(M, { body: "x" })).status === 403);
-  check("群主随时能发（本地投递 502）", (await post(O, { body: "x" })).status === 502);
-  check("GET → 405", (await M.as("GET", `/account/${M.id}/channels/${gid}/messages`)).status === 405);
-  const on = await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { member_send: "yes" });
-  check("member_send 只收布尔", on.json?.data?.channels?.find((c) => c.id === gid)?.member_send === undefined);
-  await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { member_send: true });
-  check("★ 打开后成员能发（走到投递）", (await post(M, { body: "我来看看" })).status === 502);
-  check("critical → 400", (await post(M, { body: "x", level: "critical" })).status === 400);
+  const retired = (r) => r.status === 403 && r.json?.data?.reason === "group_messages_retired";
+  const messages = (who) => `/account/${who.id}/channels/${gid}/messages`;
+  check("★ 成员发 → 403 group_messages_retired", retired(await M.as("POST", messages(M), { body: "x" })));
+  check("★ 群主发也 → 403（不再走到投递）", retired(await O.as("POST", messages(O), { body: "x" })));
+  let every = true;
+  for (const method of ["GET", "PUT", "PATCH", "DELETE"]) every &&= retired(await M.as(method, messages(M), method === "GET" || method === "DELETE" ? undefined : { body: "x" }));
+  check("什么方法都 → 403", every);
+  check("凭据不对也 → 403：鉴权之前就回了", retired(await call("POST", messages(M), { secret: "wrong-secret", body: { body: "x" } })));
+  const path = `/account/${O.id}/channels/${gid}`;
+  const odd = await O.as("PATCH", path, { member_send: "yes" });
+  check("member_send 不是布尔：照旧不认，200", odd.status === 200 && odd.json?.data?.channels?.find((c) => c.id === gid)?.member_send === undefined, odd.text);
+  check("★ member_send: true → 403 group_messages_retired", retired(await O.as("PATCH", path, { member_send: true })));
+  const off = await O.as("PATCH", path, { member_send: false });
+  check("member_send: false → 200，什么也不改", off.status === 200 && off.json?.data?.channels?.find((c) => c.id === gid)?.member_send === undefined, off.text);
 }
 
 console.log("\n★ 接收方偏好");

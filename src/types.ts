@@ -188,7 +188,11 @@ export interface Channel {
    * App 的群组页上就找不到刚建好的群。普通通道邀请了人照样算群（看人数），这个标记只补「刚建、还没人」那段
    */
   group?: boolean;
-  /** 群主允许成员往群里发消息（POST .../messages）。默认关：群是群主的推送入口，不是聊天室 */
+  /**
+   * 旧版的「允许成员发消息」，只读不写：这个功能已停用，群组只接收推送（见 routes/account.ts groupMessagesRetired）。
+   * 留着只为一件事：旧记录上为 true 的仍按群组算（见 group-security.ts isGroupChannel），大陆部署的群组范围不会因此降级。
+   * 通道视图不再给出它；群主关掉开关时顺手删掉
+   */
   memberSend?: boolean;
 }
 

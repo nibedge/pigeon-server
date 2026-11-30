@@ -336,6 +336,7 @@ Shorthand: \`label=target\`, separated by semicolons/newlines. Prefix the label 
 JSON fields: \`type\` (\`open\`, \`http\`, \`copy\`, \`reply\`), \`label\` (required, up to 20 characters), \`url\`, \`method\`, \`headers\` (up to 8), \`body\`, \`value\` (copy text), \`destructive\` and \`auth\`. Server-controlled headers such as \`Host\` and \`X-Pigeon-*\` cannot be overridden. Definitions and headers go to every recipient's phone. \`Authorization\` and \`Cookie\` are rejected; never put credentials in other headers either. Destinations should verify Pigeon's [signature](#receipts).
 
 - \`open\`/\`copy\` run on the phone. \`http\`/\`reply\` are forwarded by the server. The app returns signed definitions unchanged to \`POST /account/{id}/channels/{cid}/actions\` as \`{message_id, index, actions, act_sig, reply_text}\`, receiving \`{status, ok, error}\`. The server verifies the exact definitions using \`act_sig\` before requesting the destination.
+- Groups only receive messages and do not support \`reply\` buttons: a push to a group drops them and explains why in \`warnings\`.
 - Only public HTTPS domain names are accepted, excluding IPs, internal hosts, credential-bearing URLs and Pigeon itself. Timeout: 5 seconds. Redirects: up to 3, HTTPS on the same host and port only.
 - Definitions count toward the 4 KB payload and can use at most about 1.5 KB. Encryption-only channels reject buttons because their labels/URLs cannot be encrypted for this feature. Supplied or new default buttons return 400; older defaults stop being sent when encryption-only is enabled. Invalid definitions return 400.
 - Forwarded requests carry \`X-Pigeon-Timestamp\`, \`X-Pigeon-Signature\` and \`X-Pigeon-Event: action\` or \`reply\`, signed using the channel callback secret and binding method, URL and event. Without an explicit \`body\`, \`POST\`/\`PUT\`/\`PATCH\` send \`{"event","channel_id","id","by","at","action","index"}\`. See [verification](#receipts).
@@ -429,22 +430,11 @@ The app registers activity tokens; senders do not need them. These endpoints doc
   },
   {
     id: "groups",
-    title: "Groups and recipient controls",
+    title: "Groups: shared receiving, claims and recipient controls",
     md: `
 Invite others to receive a channel's notifications. Only its owner sees the push address or manages settings/members. Member calls to management endpoints return 403; API responses and notifications never reveal the address. Invite codes have 8 characters, last 7 days and require confirmation before joining. Group notifications offer a claim button; see [repeat reminders](#repeat).
 
-### Member messages
-
-The owner can turn on Allow Members to Send Messages using \`PATCH /account/{id}/channels/{cid}\` with \`"member_send": true\`. It is off by default. Members can then send from the app; the owner can always send:
-
-~~~
-POST /account/{id}/channels/{cid}/messages
-{"title"?: "…", "body": "…", "level"?: "passive" | "active" | "timeSensitive"}
-~~~
-
-- Only title (up to 100 characters), body (up to 1,000) and level (at most time-sensitive) are accepted. Encryption-only groups use \`ciphertext\` and \`iv\` instead. Channel defaults are not applied; links, images and repeat reminders are unavailable here.
-- Content filtering, encryption-only mode, suspension and the channel's 60-per-minute limit still apply. Each person may send up to 20 per minute.
-- The payload's \`sender\` is the person's display name, also used as title when omitted. The sender's own devices receive silently for history.
+Groups only receive. Every group message comes from the push address or a [sender token](#tokens); nobody can post to a group from the app. The Allow Members to Send Messages switch (\`"member_send": true\`) and the group message endpoint (\`POST /account/{id}/channels/{cid}/messages\`) that older app versions still use are retired and always return 403 with \`data.reason\` set to \`group_messages_retired\`.
 
 ### Recipients remain in control
 

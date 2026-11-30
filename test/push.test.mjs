@@ -1331,6 +1331,33 @@ console.log("\n★ 只收加密：密文之外带明文字段也拒");
   check("★ warnings 里说明按钮没加上、为什么", (sealed.json?.data.warnings ?? []).some((w) => w.includes("按钮没加上") && w.includes("只收加密")), sealed.text);
 }
 
+console.log("\n★ 群组只接收消息：「回一句」不随群组的推送下发，推送照常；个人通道不受影响");
+{
+  const DROPPED = "「回一句」按钮没加上：群组只接收消息，群里不能回复";
+  const { env, channels: [grp, solo, dflt] } = entryEnv([{ members: 2 }, {}, { members: 1, defaults: { actions: "回一句=reply; 收到" } }]);
+  let before = apns.length;
+  const mixed = await read(hit(env, `/${grp.key}`, post({ title: "要人回话", id: "g1", actions: [{ type: "http", label: "收到" }, { type: "reply", label: "回一句" }, { type: "copy", label: "复制", value: "SF1" }] })));
+  const sent = apns.slice(before);
+  const payload = sent[0]?.payload ?? {};
+  check("★ 群组带 reply → 照常 200，三台设备都送到（不回 400）", mixed.status === 200 && sent.length === 3, mixed.text);
+  check("★ payload 去掉 reply，剩下的照原顺序，凭据照签", payload.actions === JSON.stringify([{ t: "http", l: "收到" }, { t: "copy", l: "复制", v: "SF1" }]) && /^[A-Za-z0-9_-]{22}$/.test(payload.act_sig ?? ""), JSON.stringify(payload));
+  check("★ warnings 说明「回一句」没加上、为什么", (mixed.json?.data.warnings ?? []).includes(DROPPED), mixed.text);
+
+  before = apns.length;
+  const only = await read(hit(env, `/${grp.key}`, post({ title: "只有回一句", id: "g2", actions: "回一句=reply https://hooks.example.com/r" })));
+  const onlyPayload = apns.slice(before)[0]?.payload ?? {};
+  check("★ 按钮只有 reply：照常送到，payload 不带 actions、act_sig", only.status === 200 && onlyPayload.id === "g2" && onlyPayload.actions === undefined && onlyPayload.act_sig === undefined, JSON.stringify(onlyPayload));
+  check("同样在 warnings 里说明", (only.json?.data.warnings ?? []).includes(DROPPED), only.text);
+
+  const fromDefaults = await read(hit(env, `/${dflt.key}`, post({ title: "用默认按钮", id: "g3" })));
+  const dfltPayload = apns.at(-1)?.payload ?? {};
+  check("★ 通道默认按钮里的 reply 同样去掉（之前是个人通道时设的）", fromDefaults.status === 200 && dfltPayload.id === "g3" && dfltPayload.actions === JSON.stringify([{ t: "http", l: "收到" }]) && (fromDefaults.json?.data.warnings ?? []).includes(DROPPED), `${dfltPayload.actions} ${fromDefaults.text}`);
+
+  const personal = await read(hit(env, `/${solo.key}`, post({ title: "个人", id: "p1", actions: "回一句=reply; 收到" })));
+  const soloPayload = apns.at(-1)?.payload ?? {};
+  check("★ 个人通道的 reply 照常下发，没有警告", personal.status === 200 && soloPayload.id === "p1" && soloPayload.actions === JSON.stringify([{ t: "reply", l: "回一句" }, { t: "http", l: "收到" }]) && typeof soloPayload.act_sig === "string" && (personal.json?.data.warnings ?? []).length === 0, `${soloPayload.actions} ${personal.text}`);
+}
+
 console.log("\n★ 请求体没认出来：说出原因");
 {
   const { env, channels: [ch] } = entryEnv();

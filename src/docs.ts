@@ -357,6 +357,7 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"验�
 JSON 写法每个按钮的字段：\`type\`（\`open\` \`http\` \`copy\` \`reply\`）、\`label\`（必填，20 字以内）、\`url\`、\`method\`、\`headers\`（最多 8 个，\`Host\`、\`X-Pigeon-*\` 这类由服务端定的不能改；按钮连同请求头会发到每个接收者手机上，\`Authorization\`、\`Cookie\` 这类凭据不收，别的头里也别放密钥 —— 接收方靠[签名](#receipts)确认请求来自 Pigeon）、\`body\`、\`value\`（\`copy\` 要复制的内容）、\`destructive\`、\`auth\`。
 
 - \`open\`、\`copy\` 在手机上就地完成。\`http\`、\`reply\` 交给服务端代发：payload 里带着按钮定义和服务端签的 \`act_sig\`，点按时 App 原样交回 \`POST /account/{id}/channels/{cid}/actions\`（\`{message_id, index, actions, act_sig, reply_text}\`，回 \`{status, ok, error}\`），服务端确认这组按钮真是这个通道推出去、一个字没改过，再替你去请求。
+- 群组只接收消息，不支持 \`reply\`（回一句）按钮：推到群组时这类按钮会被去掉，\`warnings\` 里说明原因。
 - 地址只收 https 的公网域名（不收 IP、内网域名、带账号密码的地址、Pigeon 自己）。代发最多等 5 秒，重定向只跟同主机、同端口的 https，最多 3 跳。
 - 按钮的定义算进 4KB 的额度（最多约 1.5KB）；只收加密的通道不收按钮（名字和地址没法加密）：推送带了、设成通道默认值都回 400，打开「只收加密」之前设下的默认按钮也不再随推送下发。写错了当场回 400。
 - 代发的请求带上通道回调密钥的签名头（\`X-Pigeon-Timestamp\`、\`X-Pigeon-Signature\`、\`X-Pigeon-Event: action\` 或 \`reply\`，签名绑着方法、地址和事件，核对方法见[回执与回调](#receipts)）。按钮没给 \`body\` 时，\`POST\` / \`PUT\` / \`PATCH\` 发一份说明谁点了什么的 JSON：\`{"event","channel_id","id","by","at","action","index"}\`。
@@ -450,22 +451,11 @@ curl https://{site}/{key} -d id=db-01 -d status=resolved --data-urlencode "body=
   },
   {
     id: "groups",
-    title: "群组：一起收、成员发消息、各人自己的提醒级别",
+    title: "群组：一起收、认领、各人自己的提醒级别",
     md: `
 一个通道可以邀请别人一起接收。只有创建者能看到推送地址、改设置、管成员；成员调管理接口一律 403，接口和推送里都拿不到地址。邀请码 8 位、7 天有效，加入前必须确认。群组通知带「我来处理」按钮，见[重复提醒与认领](#repeat)。
 
-### 成员发消息
-
-群主可以打开「允许成员发消息」（\`PATCH /account/{id}/channels/{cid}\` 带 \`"member_send": true\`，默认关），成员就能在 App 里往群里发一句话；群主自己随时能发：
-
-~~~
-POST /account/{id}/channels/{cid}/messages
-{"title"?: "…", "body": "…", "level"?: "passive" | "active" | "timeSensitive"}
-~~~
-
-- 只有标题（100 字以内）、正文（1000 字以内）、级别，最高到时效性；只收加密的群改交 \`ciphertext\` 和 \`iv\`。通道的默认参数不垫底，没有链接、图片、重复提醒。
-- 群里的违禁词过滤、只收加密、停用、每个通道每分钟 60 条照样管；每个人每分钟最多 20 条。
-- 推出去的 payload 带 \`sender\`（发消息的人的显示名），没写标题时标题就是这个名字；发消息的人自己的设备静默收下，只进历史。
+群组只接收：群里的消息都来自推送地址和[发送令牌](#tokens)，谁都不能在 App 里往群里发消息。旧版 App 还留着的「允许成员发消息」（\`"member_send": true\`）和往群里发消息的接口（\`POST /account/{id}/channels/{cid}/messages\`）已停用，一律回 403，\`data.reason\` 为 \`group_messages_retired\`。
 
 ### 接收者自己说了算
 

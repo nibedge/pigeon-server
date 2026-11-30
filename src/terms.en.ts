@@ -6,7 +6,7 @@ import { contactListEn } from "./support.en";
 
 /** English version of the published terms, with the same commitments and update date. */
 export function termsPageEn(host: string, contact: Contact = CONTACT): string {
-  const updated = "2026-11-10";
+  const updated = "2026-12-01";
 
   return `<!doctype html>
 <html lang="en">
@@ -34,7 +34,7 @@ ${pageMeta(host, "/terms", "Terms of Use — Pigeon", "Rules for using Pigeon: p
 <p>If you are under 14, use Pigeon only with the consent of a parent or other guardian.</p>
 
 <h2>Responsibility for content</h2>
-<p>The channel creator (group owner) sends content through their own systems or the App. Pigeon does not create, edit, or review this content in advance. Owners are responsible for everything their channels send. Members receive messages by default; if the owner enables “Allow Members to Send Messages”, they can also send messages in the App. Members cannot see the push URL or change channel settings.</p>
+<p>The channel creator (group owner) sends content through their own systems or the App. Pigeon does not create, edit, or review this content in advance. Owners are responsible for everything their channels send. Members only receive messages; they cannot post to the group, see the push URL or change channel settings.</p>
 <p>Before delivery, plaintext group pushes are checked against a prohibited-word list. Matching content is rejected. This is a minimum level of filtering and does not mean we have reviewed or endorsed other content.</p>
 
 <h2>Prohibited content</h2>

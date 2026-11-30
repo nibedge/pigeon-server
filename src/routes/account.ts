@@ -1,3 +1,4 @@
+import { isGroupChannel } from "../group-security";
 import {
   addChannel,
   authenticate,
@@ -147,8 +148,7 @@ function channelView(channel: Channel, viewerId: string, stat?: PushStat | null)
     ...(channel.suspended ? { suspended: true } : {}),
     // 作为群建的：成员还没加入时，App 也要把它放在群组里
     ...(channel.group ? { group: true } : {}),
-    // 群主允许成员往群里发消息：成员的 App 据此显示发消息的入口（见 routes/messages.ts）
-    ...(channel.memberSend ? { member_send: true } : {}),
+    // 不再给 member_send：群组只接收推送。旧记录上留着的 memberSend 也不给 —— 1.1 (155) 的 App 据此给成员显示发消息的入口
   };
   // key 是推送凭据。成员只接收，不给他看 —— 否则任何成员都能冒用这个地址
   // 往群里推消息，「只有创建者能管理这个地址」就成了空话。
@@ -493,6 +493,15 @@ export async function handleAddChannel(
   return ok({ channel: channelView(channel, auth.id) });
 }
 
+/**
+ * 群里发消息、「允许成员发消息」都已停用：群组只接收推送地址和发送令牌推来的消息，谁都不能在群里发。
+ * 1.1 (155) 及更早的 App 还留着这两个入口，服务端在这里拒掉。用 403 不用 410：那版 App 收到 403 会刷新账号，
+ * 成员那边发消息的入口随之消失（通道视图不再给 member_send）；message 原样显示给人看，reason 给程序认
+ */
+export function groupMessagesRetired(): Response {
+  return fail(403, "群组只接收推送，不能在群里发消息。", { reason: "group_messages_retired" });
+}
+
 /** PATCH /account/{id}/channels/{cid} —— 仅创建者 */
 export async function handleUpdateChannel(
   request: Request,
@@ -502,10 +511,26 @@ export async function handleUpdateChannel(
 ): Promise<Response> {
   const auth = await requireAuth(request, env, accountId);
   if (auth instanceof Response) return auth;
+  const body = await readJSON(request);
+  // 「允许成员发消息」已停用（1.1 (155) 的 App 还有这个开关）：要打开的整个请求拒掉，
+  // 放在读通道、升级成群和任何写入之前。member_send 不是布尔的照旧不认、不报错
+  if (body.member_send === true) return groupMessagesRetired();
   const channel = await requireChannel(env, auth, channelId, true);
   if (channel instanceof Response) return channel;
 
-  const body = await readJSON(request);
+  // 默认的按钮、回调地址先验一遍：错了当场说，不等推送时才悄悄丢掉（见 actions.ts）。
+  // 只收加密、是不是群组都看这次请求之后：同一个请求里一边打开「只收加密」或设成群组、一边设默认按钮的也要拦下。
+  // 群组的默认按钮不能带「回一句」；但原样交回已存的那份不拦 —— App 存级别、铃声时会把整份默认值带回来，
+  // 通道还是个人通道时存下的「回一句」不该让群主从此什么设置都存不了（投递时照样会去掉，见 prepareInteraction）
+  if (body.defaults && typeof body.defaults === "object") {
+    const submitted = body.defaults as Record<string, unknown>;
+    const e2eOnly = "policy" in body ? parsePolicy(body.policy).e2eOnly === true : channel.policy?.e2eOnly === true;
+    const willBeGroup = body.group === true || (body.group !== false && isGroupChannel(channel));
+    const sentActions = submitted.actions === undefined ? null : defaultParamValue("actions", submitted.actions);
+    const unchangedActions = sentActions !== null && sentActions === channel.defaults?.actions;
+    const rejected = defaultsRejection(submitted, new URL(request.url).host, e2eOnly, willBeGroup && !unchangedActions);
+    if (rejected) return fail(400, rejected);
+  }
   if (typeof body.name === "string") {
     channel.name = body.name.trim().slice(0, 40) || channel.name;
   }
@@ -515,17 +540,11 @@ export async function handleUpdateChannel(
     if (body.group) channel.group = true;
     else delete channel.group;
   }
-  // 允许成员往群里发消息。只收布尔，默认关（见 routes/messages.ts）
-  if (typeof body.member_send === "boolean") {
-    if (body.member_send) channel.memberSend = true;
-    else delete channel.memberSend;
-  }
+  // 关掉「允许成员发消息」：功能已停用，顺手清掉旧记录上的标记。群的身份不受影响 ——
+  // 大陆部署按已存的 scope 只升不降（见 db.ts putChannel），Workers 上这个标记本来就不决定任何权限
+  if (body.member_send === false) delete channel.memberSend;
   if (body.defaults && typeof body.defaults === "object") {
-    // 默认的按钮、回调地址先验一遍：错了当场说，不等推送时才悄悄丢掉（见 actions.ts）
-    // 只收加密看的是这次请求之后的策略：同一个请求里一边打开「只收加密」、一边设默认按钮的也要拦下
-    const e2eOnly = "policy" in body ? parsePolicy(body.policy).e2eOnly === true : channel.policy?.e2eOnly === true;
-    const rejected = defaultsRejection(body.defaults as Record<string, unknown>, new URL(request.url).host, e2eOnly);
-    if (rejected) return fail(400, rejected);
+    // 已经在上面（升级成群之前）验过了
     const cleaned: Record<string, string> = {};
     for (const [k, v] of Object.entries(body.defaults as Record<string, unknown>)) {
       // 只收推送参数认识的名字，否则默认值就成了往 payload 里夹带任意字段的后门

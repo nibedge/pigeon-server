@@ -62,7 +62,6 @@ console.log("\n★ 分拨规则：紧急授权、免打扰、最低级别");
   check("最低级别 = 紧急、授权了：紧急原样送", tierFor({ id: "f", prefs: { minLevel: { chanG: "critical" }, critical: { chanG: true } } }, channel, "critical", ctx) === "asis");
   check("★ 自己建的通道也认最低级别", tierFor({ id: "owner", prefs: { minLevel: { chanG: "timeSensitive" } } }, channel, "active", ctx) === "quiet");
 
-  check("★ 发消息的人自己：静默收下", tier(plain, "timeSensitive", channel, { now, senderId: "plain" }) === "quiet");
   const split = splitRecipients([owner, plain, muted, allowed], channel, "critical", ctx);
   check("一次分成三拨", split.asis.map((a) => a.id).join() === "owner,allowed" && split.capped.map((a) => a.id).join() === "plain" && split.quiet.map((a) => a.id).join() === "muted", JSON.stringify(split));
   check("级别高低：passive < active < timeSensitive < critical，认不出的按 active", levelRank("passive") < levelRank("active") && levelRank("active") < levelRank("timeSensitive") && levelRank("timeSensitive") < levelRank("critical") && levelRank("weird") === levelRank("active"));

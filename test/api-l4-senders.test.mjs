@@ -1,6 +1,7 @@
 /**
- * 发送令牌、换掉的地址、成员发消息（L4）：令牌推出去带 from、按令牌的限制收一收、停用和每分钟上限、
- * /s/{令牌} 网页、换地址后旧地址 410 并提醒创建者、成员在群里发消息带 sender、发消息的人自己静默收下。
+ * 发送令牌、换掉的地址、群里发消息已停用（L4）：令牌推出去带 from、按令牌的限制收一收、停用和每分钟上限、
+ * /s/{令牌} 网页、换地址后旧地址 410 并提醒创建者、推送方冒充不了 sender / sender_id / reply_to、
+ * 群组只接收推送（往群里发消息、「允许成员发消息」一律 403 group_messages_retired）。
  * 看的是推到每台设备上的 payload，所以在进程里跑（见 l4-harness.mjs）：
  *
  *   node test/api-l4-senders.test.mjs
@@ -46,8 +47,10 @@ let nas;
   check("不带 sender", sent.every((a) => a.payload.sender === undefined));
   const byKey = await capture(() => call(env, "GET", `/${G.key}/${encodeURIComponent("直接用 key")}`));
   check("用 key 推的不带 from", byKey.sent.every((a) => a.payload.from === undefined));
-  const spoof = await capture(() => call(env, "POST", `/${G.key}`, { body: { body: "冒充", from: "老板", sender: "老板" } }));
-  check("★ from、sender 不是推送参数：发送方冒充不了", spoof.sent.every((a) => a.payload.from === undefined && a.payload.sender === undefined));
+  const spoof = await capture(() => call(env, "POST", `/${G.key}`, { body: { body: "冒充", from: "老板", sender: "老板", sender_id: O.id, reply_to: { message_id: "x", channel_id: G.id, body: "被引用的话" } } }));
+  check("★ from、sender、sender_id、reply_to 不是推送参数：发送方冒充不了", spoof.sent.length === 3 && spoof.sent.every((a) => a.payload.from === undefined && a.payload.sender === undefined && a.payload.sender_id === undefined && a.payload.reply_to === undefined), JSON.stringify(spoof.sent[0]?.payload));
+  const spoofQuery = await capture(() => call(env, "GET", `/${G.key}/${encodeURIComponent("冒充")}?sender=${encodeURIComponent("老板")}&sender_id=${O.id}&reply_to=x`));
+  check("★ 查询参数里的 sender、sender_id、reply_to 也不收", spoofQuery.sent.length === 3 && spoofQuery.sent.every((a) => a.payload.sender === undefined && a.payload.sender_id === undefined && a.payload.reply_to === undefined), JSON.stringify(spoofQuery.sent[0]?.payload));
 
   const bearer = await capture(() => call(env, "POST", "/", { body: { body: "根路径" }, headers: { authorization: `Bearer ${nas.value}` } }));
   check("★ Authorization: Bearer 令牌 → 照样推", bearer.result.status === 200 && bearer.sent[0]?.payload.from === "NAS", bearer.result.text);
@@ -202,65 +205,55 @@ console.log("\n★ 删掉的令牌：410，创建者收到提醒（写明令牌�
   check("列表里没了", !(await O.as("GET", `/account/${O.id}/channels/${G.id}/tokens`)).json?.data?.tokens?.some((t) => t.id === doomed.token.id));
 }
 
-// ── 成员发消息 ──────────────────────────────────────────────────────
+// ── 群里发消息已停用 ────────────────────────────────────────────────
 
-console.log("\n★ 成员在群里发消息");
+console.log("\n★ 群里发消息已停用：群组只接收推送地址和发送令牌推来的消息");
 {
-  const post = (who, body) => capture(() => who.as("POST", `/account/${who.id}/channels/${G.id}/messages`, body));
-  const closed = await post(M, { body: "我到家了" });
-  check("★ 群主没开：成员 → 403", closed.result.status === 403 && closed.result.json?.message === "群主没有开放成员发消息" && closed.sent.length === 0, closed.result.text);
-  const byOwner = await post(O, { body: "晚饭好了" });
-  check("★ 群主自己随时能发", byOwner.result.status === 200 && byOwner.result.json?.data?.delivered === 3, byOwner.result.text);
-  check("payload 带 sender = 群主名", byOwner.sent.every((a) => a.payload.sender === "老王"));
+  const RETIRED = "群组只接收推送，不能在群里发消息。";
+  const retired = (r) => r.status === 403 && r.json?.message === RETIRED && r.json?.data?.reason === "group_messages_retired";
+  const messages = (who) => `/account/${who.id}/channels/${G.id}/messages`;
+  const snapshot = () => JSON.stringify([...env.PIGEON_KV.store.entries()]);
+  env.RL_ACCOUNT.reset();
+  const stored = snapshot();
 
-  const on = await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { member_send: true });
-  check("群主打开「允许成员发消息」", on.status === 200 && on.json?.data?.channels?.find((c) => c.id === G.id)?.member_send === true);
-  const memberView = (await M.as("GET", `/account/${M.id}`)).json?.data?.channels?.find((c) => c.id === G.id);
-  check("★ 成员看得到这个开关（App 据此显示发消息的入口）", memberView?.member_send === true && memberView.key === undefined);
-  check("★ 成员改不了这个开关 → 403", (await M.as("PATCH", `/account/${M.id}/channels/${G.id}`, { member_send: false })).status === 403);
-
-  const said = await post(M, { body: "我到家了", level: "timeSensitive" });
-  check("★ 成员发 → 200", said.result.status === 200 && typeof said.result.json?.data?.id === "string", said.result.text);
-  check("★ payload 带 sender = 李四", said.sent.length === 3 && said.sent.every((a) => a.payload.sender === "李四"));
-  check("★ 没写标题：标题是发消息的人（旧版 App 也看得出是谁）", said.sent.every((a) => a.payload.aps.alert.title === "李四" && a.payload.aps.alert.body === "我到家了"));
-  check("★ 发消息的人自己：静默收下", one(said.sent, M)?.aps["interruption-level"] === "passive");
-  check("别人：按他选的级别", one(said.sent, O)?.aps["interruption-level"] === "time-sensitive");
-  check("群里的消息照样带「我来处理」", one(said.sent, O)?.aps.category === "pigeonNotification.group");
-  const titled = await post(N, { title: "买菜", body: "要葱吗" });
-  check("写了标题就用他的标题", titled.sent.every((a) => a.payload.aps.alert.title === "买菜" && a.payload.sender === "张三"));
-  const twice = await post(N, { title: "买菜", body: "要葱吗" });
-  check("★ 同一句话再发一次不会被当成重复压掉", twice.result.status === 200 && twice.result.json?.data?.suppressed === undefined && twice.sent.length === 3);
-
-  check("★ critical → 400", (await post(M, { body: "x", level: "critical" })).result.status === 400);
-  check("认不出的级别 → 400", (await post(M, { body: "x", level: "loud" })).result.status === 400);
-  check("没有内容 → 400", (await post(M, { title: "  " })).result.status === 400);
-  const spam = await post(M, { body: "加我 裸 聊" });
-  check("★ 群里的违禁词过滤照样管", spam.result.status === 400 && spam.sent.length === 0, spam.result.text);
-  const extra = await post(M, { body: "带链接", url: "https://example.com", repeat: "5", image: "https://example.com/a.png" });
-  check("★ 只收标题、正文、级别：链接、重复提醒、图片不带", extra.sent.every((a) => a.payload.url === undefined && a.payload.repeat === undefined && a.payload.image === undefined));
-  await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { defaults: { repeat: "5", url: "https://example.com/x" } });
-  const noDefaults = await post(M, { body: "默认值不垫底" });
-  check("★ 通道默认值不套到人发的消息上", noDefaults.sent.every((a) => a.payload.repeat === undefined && a.payload.url === undefined), JSON.stringify(noDefaults.sent[0]?.payload));
-  await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { defaults: {} });
-
+  const byMember = await capture(() => M.as("POST", messages(M), { body: "我到家了" }));
+  check("★ 成员发 → 403 group_messages_retired，一台都没推", retired(byMember.result) && byMember.sent.length === 0, byMember.result.text);
+  const byOwner = await capture(() => O.as("POST", messages(O), { body: "晚饭好了", reply_to: { message_id: "x", channel_id: G.id } }));
+  check("★ 群主发也 → 403，一台都没推", retired(byOwner.result) && byOwner.sent.length === 0, byOwner.result.text);
+  let others = true;
+  for (const method of ["GET", "PUT", "PATCH", "DELETE"]) others &&= retired(await M.as(method, messages(M), method === "GET" || method === "DELETE" ? undefined : { body: "x" }));
+  check("别的方法也 → 403", others);
+  const anonymous = await call(env, "POST", messages(M), { body: { body: "x" } });
+  const wrong = await call(env, "POST", messages(M), { body: { body: "x" }, secret: "wrong-secret" });
+  check("★ 不带凭据、凭据不对也 → 403：鉴权之前就回了", retired(anonymous) && retired(wrong), `${anonymous.status} ${wrong.status}`);
+  check("★ 存储一点没动、不占账号限流", snapshot() === stored && env.RL_ACCOUNT.counts.size === 0, JSON.stringify([...env.RL_ACCOUNT.counts.keys()]));
   const outsider = await newAccount(env, "外人");
-  check("外人 → 404", (await post(outsider, { body: "x" })).result.status === 404);
+  check("外人 → 同样 403", retired(await outsider.as("POST", messages(outsider), { body: "x" })));
 
-  await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { policy: { e2eOnly: true } });
-  check("只收加密的群：明文 → 400", (await post(M, { body: "明文" })).result.status === 400);
-  const sealed = await post(M, { ciphertext: "Y2lwaGVydGV4dA==", iv: "aXZpdml2aXZpdml2" });
-  check("★ 只收加密的群：带密文 → 200，不补明文标题（系统照常显示「加密消息」）", sealed.result.status === 200 && sealed.sent.every((a) => a.payload.ciphertext && a.payload.aps.alert.body.includes("加密") && a.payload.sender === "李四"), sealed.result.text);
-  check("密文格式不对 → 400", (await post(M, { ciphertext: "x", iv: "<bad>" })).result.status === 400);
-  await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { policy: null });
+  const path = `/account/${O.id}/channels/${G.id}`;
+  const before = env.PIGEON_KV.store.get(`chan:${G.id}`);
+  const on = await O.as("PATCH", path, { member_send: true });
+  check("★ 打开「允许成员发消息」→ 403 group_messages_retired", retired(on), on.text);
+  const renamed = await O.as("PATCH", path, { member_send: true, name: "改个名" });
+  check("同一个请求里的其他改动也不生效", retired(renamed) && env.PIGEON_KV.store.get(`chan:${G.id}`) === before);
+  check("成员想打开 → 同样 403", retired(await M.as("PATCH", `/account/${M.id}/channels/${G.id}`, { member_send: true })));
+  const weird = await O.as("PATCH", path, { member_send: "yes" });
+  check("member_send 不是布尔：照旧不认，200", weird.status === 200 && weird.json?.data?.channels?.find((c) => c.id === G.id)?.member_send === undefined, weird.text);
+  const off = await O.as("PATCH", path, { member_send: false });
+  check("关掉 → 200（什么也不用改）", off.status === 200 && off.json?.data?.channels?.find((c) => c.id === G.id)?.member_send === undefined, off.text);
 
-  env.RL_ACCOUNT.reset();
-  let last;
-  for (let i = 0; i < 21; i++) last = await M.as("POST", `/account/${M.id}/channels/${G.id}/messages`, { body: `第 ${i} 条` });
-  check("★ 每人每分钟 20 条，第 21 条 429", last.status === 429 && last.headers.get("retry-after") === "60", last.text);
-  env.RL_ACCOUNT.reset();
+  // 停用之前打开过开关的群：记录上还留着 memberSend
+  const legacy = JSON.parse(env.PIGEON_KV.store.get(`chan:${G.id}`));
+  env.PIGEON_KV.store.set(`chan:${G.id}`, JSON.stringify({ ...legacy, memberSend: true }));
+  const ownerView = (await O.as("GET", `/account/${O.id}`)).json?.data?.channels?.find((c) => c.id === G.id);
+  const memberView = (await M.as("GET", `/account/${M.id}`)).json?.data?.channels?.find((c) => c.id === G.id);
+  check("★ 旧记录上的 memberSend：群主、成员的视图都不给 member_send（1.1 (155) 成员的发消息入口随之消失）", ownerView && memberView && !("member_send" in ownerView) && !("member_send" in memberView), JSON.stringify(memberView));
+  check("旧记录照样是群", ownerView?.group === true && memberView?.group === true);
+  await O.as("PATCH", path, { member_send: false });
+  check("★ 群主关掉时顺手清掉旧标记", JSON.parse(env.PIGEON_KV.store.get(`chan:${G.id}`)).memberSend === undefined);
 
-  await O.as("PATCH", `/account/${O.id}/channels/${G.id}`, { member_send: false });
-  check("关掉之后成员又 → 403", (await post(M, { body: "x" })).result.status === 403);
+  const still = await capture(() => call(env, "GET", `/${G.key}/${encodeURIComponent("推送地址照常")}`));
+  check("★ 推送地址照常推给全群，不带 sender、sender_id", still.result.status === 200 && still.sent.length === 3 && still.sent.every((a) => a.payload.sender === undefined && a.payload.sender_id === undefined), still.result.text);
 }
 
 

@@ -21,7 +21,7 @@ export function contactListEn(contact: Contact = CONTACT): string {
 
 /** English version of support.ts, with the same update date and UI labels. */
 export function supportPageEn(host: string, contact: Contact = CONTACT): string {
-  const updated = "2026-11-10";
+  const updated = "2026-12-01";
   const site = escapeHtml(host);
 
   return `<!doctype html>
@@ -69,7 +69,7 @@ ${pageMeta(host, "/support", "Help & Support — Pigeon", "Help with notificatio
 <p>This device does not yet have the channel key. For your own channel, use the same iCloud Keychain as the device that created the channel, or pair the devices by scanning the code. For an encrypted group, join using the owner's complete invitation link. The group key is in the link; entering only the invitation code does not provide it.</p>
 
 <h3>Can group members send messages?</h3>
-<p>Members receive messages by default. If the owner enables “Allow Members to Send Messages”, members can also send messages in the App. They still cannot see the push URL or change channel settings. The owner remains responsible for the channel's content.</p>
+<p>No. Groups only receive: every group message comes from the owner's push URL or sender tokens, such as scripts and monitors. Members can tap “I'm on it” or other notification buttons, report the group, or block its owner. They cannot see the push URL or change channel settings. The owner remains responsible for the channel's content.</p>
 
 <h3>How do I stop repeated reminders?</h3>
 <p>Tap “Got it, stop reminding” or “I'm on it” on the notification. Alternatively, send <code>status=resolved</code> with the same id, for example: <code>curl https://${site}/{key} -d id=db-01 -d status=resolved --data-urlencode "body=Recovered"</code>. Reminders stop after at most one hour.</p>

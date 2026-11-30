@@ -317,6 +317,15 @@ export function parseActions(raw: string, ownHost?: string): Parsed {
 /** 只收加密的通道为什么不收按钮。推送带了、设默认值、投递时丢掉，说的都是这一句 */
 export const E2E_NO_ACTIONS = "这个通道只收加密消息：按钮的名字和地址没法加密，不能带 actions";
 
+/**
+ * 群组只接收消息，不带「回一句」（reply）按钮：在群里打字往外发就成了群聊。
+ * 推到群组的照常投递，只去掉这类按钮（见 prepareInteraction）；设成群组的默认按钮回 400（见 defaultsRejection）；
+ * 旧通知、旧版 App 上点了也拒（见 routes/actions.ts）。个人通道不受影响
+ */
+export const GROUP_REPLY_DROPPED = "「回一句」按钮没加上：群组只接收消息，群里不能回复";
+export const GROUP_REPLY_DEFAULTS = "群组的默认按钮不能带「回一句」：群组只接收消息";
+export const GROUP_REPLY_REFUSED = "群组只接收消息，不能在群里回复。";
+
 export function interactionRejection(
   channel: Pick<Channel, "policy">,
   own: PushParams,
@@ -348,9 +357,10 @@ export const MAX_DEFAULT_VALUE = 200;
 /**
  * 创建者给通道设默认的 actions、callback 时先验一遍，有问题当场回绝（400）。
  * 否则要等到下一条推送才在 warnings 里看到「按钮没加上」—— 设默认值的人多半不看推送响应。
- * 默认值每项最多 200 字、超了会被截断：按钮定义和地址截断了就坏了，所以超长也算错
+ * 默认值每项最多 200 字、超了会被截断：按钮定义和地址截断了就坏了，所以超长也算错。
+ * group：这次请求之后通道是群组 —— 默认按钮里不能有「回一句」
  */
-export function defaultsRejection(defaults: Record<string, unknown>, ownHost?: string, e2eOnly = false): string | null {
+export function defaultsRejection(defaults: Record<string, unknown>, ownHost?: string, e2eOnly = false, group = false): string | null {
   for (const name of ["actions", "callback"] as const) {
     const raw = defaults[name];
     if (raw === undefined || raw === null || raw === "") continue;
@@ -360,14 +370,15 @@ export function defaultsRejection(defaults: Record<string, unknown>, ownHost?: s
     if (Array.from(text).length > MAX_DEFAULT_VALUE) {
       return `默认的 ${name} 最多 ${MAX_DEFAULT_VALUE} 个字；更长的请在每次推送时带上`;
     }
-    const problem = name === "callback" ? urlProblem(text.trim(), "默认回调地址", ownHost) : errorOf(parseActions(text, ownHost));
+    const problem = name === "callback" ? urlProblem(text.trim(), "默认回调地址", ownHost) : errorOf(parseActions(text, ownHost), group);
     if (problem) return problem;
   }
   return null;
 }
 
-function errorOf(parsed: Parsed): string | null {
-  return "error" in parsed ? parsed.error : null;
+function errorOf(parsed: Parsed, group = false): string | null {
+  if ("error" in parsed) return parsed.error;
+  return group && parsed.actions.some((a) => a.type === "reply") ? GROUP_REPLY_DEFAULTS : null;
 }
 
 // ── 签名 ────────────────────────────────────────────────────────────
@@ -446,6 +457,8 @@ export async function actionSigValid(
  * - 撤回不带按钮
  * - 只收加密的通道不带按钮：推送自己带的入口已经回了 400，走到这里的是通道默认值 ——
  *   先设了默认按钮、后打开「只收加密」的，按钮不能随每条密文明文下发
+ * - 群组（group，由调用方用 isGroupChannel 算出）不带「回一句」：去掉它，说明进 warnings，推送照常 ——
+ *   通道可以后来才变成群组，原来的脚本不能因此推不出去。剩下的按原顺序规整、签名，序号就是最终下发的位置
  */
 export async function prepareInteraction(
   env: Env,
@@ -453,6 +466,7 @@ export async function prepareInteraction(
   messageId: string,
   params: PushParams,
   warnings: string[],
+  group = false,
 ): Promise<string | undefined> {
   const channelId = channel.id;
   if (params.callback !== undefined) {
@@ -477,7 +491,13 @@ export async function prepareInteraction(
     if ("error" in parsed) warnings.push(`按钮没加上：${parsed.error}`);
     return undefined;
   }
-  params.actions = compactActions(parsed.actions);
+  const actions = group ? parsed.actions.filter((a) => a.type !== "reply") : parsed.actions;
+  if (actions.length < parsed.actions.length) warnings.push(GROUP_REPLY_DROPPED);
+  if (actions.length === 0) {
+    delete params.actions;
+    return undefined;
+  }
+  params.actions = compactActions(actions);
   // 签不出来就不带凭据：按钮照样显示，只是要经服务端的那几个点了会被拒
   return actionSignature(env, channelId, messageId, params.actions).catch(() => undefined);
 }

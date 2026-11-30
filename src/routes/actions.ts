@@ -1,3 +1,4 @@
+import { isGroupChannel } from "../group-security";
 import {
   authenticate,
   getAck,
@@ -10,6 +11,7 @@ import {
   type Action,
   actionSigValid,
   canVerifyActions,
+  GROUP_REPLY_REFUSED,
   isServerAction,
   MAX_ACTIONS,
   parseActions,
@@ -126,6 +128,11 @@ export async function handleChannelActions(
   const action = parsed.actions[index];
   if (!action) return fail(400, "没有这个按钮");
   if (!isServerAction(action)) return fail(400, "这个按钮在手机上就能完成，不用交给服务端");
+  // 群组只接收消息：旧通知上、旧版 App（1.1 (155) 及更早）里还点得到「回一句」，在这里拒掉。
+  // 放在回执、代发、回调、广播之前，回复的文字哪儿都不去
+  if (action.type === "reply" && isGroupChannel(channel)) {
+    return fail(403, GROUP_REPLY_REFUSED, { reason: "group_reply_disabled" });
+  }
 
   const by = displayName(auth);
   const at = Date.now();

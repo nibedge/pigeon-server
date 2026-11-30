@@ -54,6 +54,7 @@ import {
   handleAck,
   handleAddDevice,
   handleBlock,
+  groupMessagesRetired,
   handleCreateAccount,
   handleCreateInvite,
   handleDeleteAccount,
@@ -82,7 +83,6 @@ import {
 } from "./routes/account";
 import { handleHeartbeat } from "./routes/heartbeat";
 import { handleCheckWatch, handlePatchWatch, handleWatchHistory } from "./routes/watches";
-import { handleMemberMessage } from "./routes/messages";
 import { handleTokenPage, handleTokens } from "./routes/tokens";
 import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal, type Sender } from "./tokens";
 import { handleActivityStartToken, handleActivityToken } from "./routes/live";
@@ -482,7 +482,7 @@ async function handlePathPush(
  *   POST   /account/{id}/channels/{cid}/tokens          新建发送令牌，仅创建者
  *   PATCH  /account/{id}/channels/{cid}/tokens/{tid}    改名、改限制、停用，仅创建者
  *   DELETE /account/{id}/channels/{cid}/tokens/{tid}    删除发送令牌，仅创建者
- *   POST   /account/{id}/channels/{cid}/messages        在群里发一条消息：创建者随时可以，成员要群主允许
+ *   ANY    /account/{id}/channels/{cid}/messages        已停用：群组只接收推送，任何方法一律 403 group_messages_retired
  *   POST   /account/{id}/channels/{cid}/ack             认领一条消息，成员也可以
  *   POST   /account/{id}/channels/{cid}/actions         点了通知按钮：服务端核对签名后代发，成员也可以（见 routes/actions.ts）
  *   GET    /account/{id}/channels/{cid}/callback-secret 通道回调密钥（POST 重置），仅创建者
@@ -518,6 +518,11 @@ async function routeAccount(
     if (method === "DELETE") return handleDeleteAccount(request, env, id);
     return fail(405, "只支持 GET、PATCH 或 DELETE");
   }
+
+  // 群里发消息已停用：群组只接收推送地址和发送令牌推来的消息。1.1 (155) 及更早的 App 还有发消息的入口，
+  // 这里不管什么方法一律回 403（那版 App 收到 403 会刷新账号，原样显示 message）。
+  // 放在鉴权和下面的大陆身份检查之前：不读存储、不占限流
+  if (section === "channels" && target && sub === "messages") return groupMessagesRetired();
 
   if (section === "selftest") {
     if (method !== "POST") return fail(405, "只支持 POST");
@@ -624,10 +629,6 @@ async function routeAccount(
       return fail(405, "只支持 GET 或 POST");
     }
     if (sub === "tokens") return handleTokens(request, env, id, target, subTarget);
-    if (sub === "messages") {
-      if (method !== "POST") return fail(405, "只支持 POST");
-      return handleMemberMessage(request, env, id, target);
-    }
     if (sub === "report") {
       if (method !== "POST") return fail(405, "只支持 POST");
       return handleReport(request, env, id, target);

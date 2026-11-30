@@ -1,3 +1,4 @@
+import { isGroupChannel } from "./group-security";
 import { isDeadToken, pushToDevice, type ApnsHeaders } from "./apns";
 import { readBody } from "./body";
 import {
@@ -976,10 +977,6 @@ export interface DeliverOptions {
    * 替换、撤回、了结、改回调都只碰得到这个令牌自己推的消息。补发的提醒不带：存下来的 id 已经加过了
    */
   idScope?: string;
-  /** 成员在群里发的：发消息的人的名字，payload 带 sender（见 routes/messages.ts） */
-  sender?: string;
-  /** 同上，发消息的人的账号 id：他自己的设备静默收下（见 receivers.ts） */
-  senderId?: string;
   /**
    * 告警演练（见 routes/selftest.ts）：第一次补发提早到 firstAt、提醒到 until 为止。
    * 真告警隔 every 分钟才补第一次、响满一小时；演练要在几分钟里走完，只补一次
@@ -1048,8 +1045,9 @@ export async function deliver(
   const headers = await pushHeaders(channel.id, shaped);
   const warnings: string[] = [];
   // 自定义按钮 / 回调地址：把 actions 规整成紧凑写法、验一遍 callback，给出按钮凭据 act_sig（思路同 ack_sig）。
-  // 有错（多半来自通道默认值、适配器或监控的推送）就去掉，说明进 warnings。放在量 payload 之前 —— 按钮也占 4KB
-  const actSig = await prepareInteraction(env, channel, messageId, shaped, warnings);
+  // 有错（多半来自通道默认值、适配器或监控的推送）就去掉，说明进 warnings。放在量 payload 之前 —— 按钮也占 4KB。
+  // 群组不带「回一句」：推送自己带的、通道默认的（withDefaults 已经并进 shaped）一样去掉
+  const actSig = await prepareInteraction(env, channel, messageId, shaped, warnings, isGroupChannel(channel));
   // 每次提醒靠 collapse-id 原地替换上一次。id 太长当不了 collapse-id（App 也没法认领它），
   // 再提醒就是在通知中心里摞一串 —— 这种只推这一次
   let every = headers["apns-collapse-id"] ? requested : 0;
@@ -1086,9 +1084,8 @@ export async function deliver(
     if (actSig) payload.act_sig = actSig;
     // 第几次提醒只出现在补发里。它不是推送参数 —— 发送方不能自己冒充「第 5 次提醒」
     if (options.reminder) payload.reminder = String(options.reminder);
-    // 谁发的也不是推送参数：令牌名、成员名由服务端按凭据填，发送方冒充不了
+    // 谁发的也不是推送参数：令牌名由服务端按凭据填，发送方冒充不了（sender、sender_id、reply_to 同样不收）
     if (options.from) payload.from = options.from;
-    if (options.sender) payload.sender = options.sender;
     // 同理：体检的 nonce 只有服务端自己的演练会带
     if (options.selftest) payload.selftest = options.selftest;
     return payload;
@@ -1133,7 +1130,7 @@ export async function deliver(
   };
   // 每个人按自己的设置拿一版：免打扰、低于自己设的最低级别的拿静默版本，没授权「紧急」的拿降成时效性的，
   // 其他人拿原样（见 receivers.ts）。几拨并发推，结果合并
-  const tiers = splitRecipients(recipients, channel, params.level, { now: Date.now(), senderId: options.senderId });
+  const tiers = splitRecipients(recipients, channel, params.level, { now: Date.now() });
   const batches = [
     { quiet: false, targets: targetsOf(tiers.asis), payload: stamp(buildPayload(params, category, origin)) },
     { quiet: false, targets: targetsOf(tiers.capped), payload: stamp(buildPayload(capCritical(params), category, origin)) },

@@ -300,8 +300,14 @@ try {
   const r1 = receipt1.json?.data ?? {};
   check("回执：认领人、按钮动作都在", r1.acked_by === "李四" && r1.actions?.length === 1 && r1.actions[0].status === 200 && r1.actions[0].ok === true, JSON.stringify(r1));
 
-  console.log("\n★ 回执长轮询：先挂着等，再有人回话");
-  await call("POST", `/${key}`, {
+  // 「回一句」只在个人通道里有：群组只接收消息（见 actions.ts GROUP_REPLY_*）。回话的整套机制在个人通道上测
+  console.log("\n★ 回执长轮询：先挂着等，再有人回话（个人通道）");
+  const R = await newAccount("钱七");
+  const rcid = R.channel.id;
+  const rkey = R.channel.key;
+  const rsecret = (await as(R)("GET", `/account/${R.id}/channels/${rcid}/callback-secret`)).json?.data?.callback_secret;
+  const rtap = (body) => as(R)("POST", `/account/${R.id}/channels/${rcid}/actions`, body);
+  const askPushed = await call("POST", `/${rkey}`, {
     body: {
       title: "要不要扩容",
       id: "ask-1",
@@ -309,42 +315,99 @@ try {
       callback: "https://hooks.example.com/pigeon-events",
     },
   });
-  const [ask] = apnsTo(M.token, (pl) => pl.id === "ask-1");
+  check("个人通道推带 reply 的消息 → 200，没有警告", askPushed.status === 200 && askPushed.json?.data?.delivered === 1 && (askPushed.json?.data?.warnings ?? []).length === 0, JSON.stringify(askPushed.json));
+  const [ask] = apnsTo(R.token, (pl) => pl.id === "ask-1");
   const ap = ask?.payload ?? {};
   check("简写的按钮也随 payload 下发", ap.actions === JSON.stringify([{ t: "reply", l: "回一句", u: "https://hooks.example.com/reply" }, { t: "http", l: "收到" }]), ap.actions);
+  check("个人通道用普通类别，带 act_sig", ap.aps?.category === "pigeonNotification" && /^[A-Za-z0-9_-]{22}$/.test(ap.act_sig ?? ""), JSON.stringify(ap));
   const t0 = Date.now();
-  const polling = call("GET", `/${key}/receipt/ask-1?wait=20`);
+  const polling = call("GET", `/${rkey}/receipt/ask-1?wait=20`);
   await sleep(1200);
-  const replied = await tap(M, { message_id: "ask-1", index: 0, actions: ap.actions, act_sig: ap.act_sig, reply_text: "我在看，十分钟" });
+  const beforeReply = inbox.length;
+  const replied = await rtap({ message_id: "ask-1", index: 0, actions: ap.actions, act_sig: ap.act_sig, reply_text: "我在看，十分钟" });
   check("回话 → 200 {status:200, ok:true}", replied.status === 200 && replied.json?.data?.ok === true && replied.json?.data?.status === 200, JSON.stringify(replied.json));
   const polled = await polling;
   const waited = Date.now() - t0;
   const pr = polled.json?.data ?? {};
   check("长轮询在回话之后几秒内返回（不等满 20 秒）", polled.status === 200 && waited > 1000 && waited < 8000, `${waited}ms`);
-  check("回执里有这句回复", pr.actions?.[0]?.type === "reply" && pr.actions[0].reply === "我在看，十分钟" && pr.actions[0].by === "李四", JSON.stringify(pr));
+  check("回执里有这句回复", pr.actions?.[0]?.type === "reply" && pr.actions[0].reply === "我在看，十分钟" && pr.actions[0].by === "钱七", JSON.stringify(pr));
   const [rp] = toHooks("/reply");
-  check("回复也发到了按钮地址，签名对得上，X-Pigeon-Event: reply", rp && signatureValid(rp, secret) && rp.headers["x-pigeon-event"] === "reply" && JSON.parse(rp.body).reply === "我在看，十分钟", rp?.body);
+  check("回复也发到了按钮地址，签名对得上，X-Pigeon-Event: reply", rp && signatureValid(rp, rsecret) && rp.headers["x-pigeon-event"] === "reply" && JSON.parse(rp.body).reply === "我在看，十分钟", rp?.body);
+  check("用的是这个个人通道自己的回调密钥", rp && !signatureValid(rp, secret));
   const replyEvent = toHooks("/pigeon-events").find((e) => e.headers["x-pigeon-event"] === "reply");
-  check("回调收到 reply 事件，带回复原文", replyEvent && JSON.parse(replyEvent.body).reply === "我在看，十分钟", replyEvent?.body);
-  const replyCast = apnsTo(O.token, (pl) => pl.id === "ask-1" && pl.action_by);
-  check("群里广播不带回复原文", replyCast.length === 1 && !replyCast[0].body.includes("十分钟"), replyCast[0]?.body);
+  check("回调收到 reply 事件，带回复原文，签名对得上", replyEvent && JSON.parse(replyEvent.body).reply === "我在看，十分钟" && signatureValid(replyEvent, rsecret), replyEvent?.body);
+  const replyCast = inbox.slice(beforeReply).filter((e) => e.host.endsWith("push.apple.com"));
+  check("个人通道不广播：回复原文没进任何推送", replyCast.length === 0 && !replyCast.some((e) => e.body.includes("十分钟")), replyCast.map((e) => e.body).join(" | "));
 
   console.log("\n★ since：只等下一件事");
   const lastAt = Math.max(...pr.actions.map((a) => a.at));
   const t1 = Date.now();
-  const idle = await call("GET", `/${key}/receipt/ask-1?wait=2&since=${lastAt}`);
+  const idle = await call("GET", `/${rkey}/receipt/ask-1?wait=2&since=${lastAt}`);
   check("带上最晚的 at 再等 → 没有新事，等满 wait 才回", idle.status === 200 && Date.now() - t1 >= 1900, `${Date.now() - t1}ms`);
   const t2 = Date.now();
-  const noSince = await call("GET", `/${key}/receipt/ask-1?wait=10`);
+  const noSince = await call("GET", `/${rkey}/receipt/ask-1?wait=10`);
   check("不带 since → 有过动作就立刻回", noSince.status === 200 && Date.now() - t2 < 1500, `${Date.now() - t2}ms`);
-  const nextPoll = call("GET", `/${key}/receipt/ask-1?wait=20&since=${lastAt}`);
+  const nextPoll = call("GET", `/${rkey}/receipt/ask-1?wait=20&since=${lastAt}`);
   await sleep(500);
-  const noted = await as(O)("POST", `/account/${O.id}/channels/${cid}/actions`, { message_id: "ask-1", index: 1, actions: ap.actions, act_sig: ap.act_sig });
-  check("王五点只回报的「收到」→ 200 {ok:true}，没有状态码", noted.status === 200 && noted.json?.data?.ok === true && noted.json?.data?.status === undefined, JSON.stringify(noted.json));
+  const noted = await rtap({ message_id: "ask-1", index: 1, actions: ap.actions, act_sig: ap.act_sig });
+  check("钱七点只回报的「收到」→ 200 {ok:true}，没有状态码", noted.status === 200 && noted.json?.data?.ok === true && noted.json?.data?.status === undefined, JSON.stringify(noted.json));
   const next = (await nextPoll).json?.data ?? {};
-  check("since 之后的那一次到了", next.actions?.some((a) => a.by === "王五" && a.label === "收到" && a.at > lastAt), JSON.stringify(next.actions));
-  const notedCast = apnsTo(M.token, (pl) => pl.id === "ask-1" && pl.action_by === "王五");
+  check("since 之后的那一次到了", next.actions?.some((a) => a.by === "钱七" && a.label === "收到" && a.at > lastAt), JSON.stringify(next.actions));
+
+  console.log("\n★ 群组只接收消息：「回一句」不随群组的推送下发");
+  const askGroup = await call("POST", `/${key}`, {
+    body: {
+      title: "群里要不要扩容",
+      id: "ask-g",
+      actions: "回一句=reply https://hooks.example.com/reply-group; 收到",
+      callback: "https://hooks.example.com/pigeon-events",
+    },
+  });
+  check("★ 推到群组带 reply → 照常 200，两台设备都送到", askGroup.status === 200 && askGroup.json?.data?.delivered === 2, JSON.stringify(askGroup.json));
+  check("★ warnings 说明「回一句」没加上、为什么", (askGroup.json?.data?.warnings ?? []).includes("「回一句」按钮没加上：群组只接收消息，群里不能回复"), JSON.stringify(askGroup.json?.data?.warnings));
+  const [askG] = apnsTo(M.token, (pl) => pl.id === "ask-g");
+  const gp1 = askG?.payload ?? {};
+  check("★ payload 里没有 reply 按钮，剩下的照原顺序，凭据照签", gp1.actions === JSON.stringify([{ t: "http", l: "收到" }]) && /^[A-Za-z0-9_-]{22}$/.test(gp1.act_sig ?? ""), `${gp1.actions} ${gp1.act_sig}`);
+  const notedG = await tap(O, { message_id: "ask-g", index: 0, actions: gp1.actions, act_sig: gp1.act_sig });
+  check("王五点只回报的「收到」→ 200 {ok:true}，没有状态码", notedG.status === 200 && notedG.json?.data?.ok === true && notedG.json?.data?.status === undefined, JSON.stringify(notedG.json));
+  const notedCast = apnsTo(M.token, (pl) => pl.id === "ask-g" && pl.action_by === "王五");
   check("只回报的广播写「已记录」", notedCast[0]?.payload.aps?.alert?.title === "王五 点了「收到」· 已记录", notedCast[0]?.payload.aps?.alert?.title);
+  const onlyReply = await call("POST", `/${key}`, { body: { title: "只有回一句", id: "ask-g2", actions: [{ type: "reply", label: "回一句" }] } });
+  const onlyG = apnsTo(M.token, (pl) => pl.id === "ask-g2")[0]?.payload;
+  check(
+    "★ 按钮只有 reply：照常送到，payload 不带 actions、act_sig，warnings 说明",
+    onlyReply.status === 200 && onlyReply.json?.data?.delivered === 2 && Boolean(onlyG) && onlyG.actions === undefined && onlyG.act_sig === undefined &&
+      (onlyReply.json?.data?.warnings ?? []).some((w) => w.includes("群组只接收消息")),
+    `${JSON.stringify(onlyReply.json)} ${JSON.stringify(onlyG)}`,
+  );
+  // 改动之前推出去的旧通知上还带着签好的 reply（这里用签名预言机造一份）：点了也拒，回复的文字哪儿都不去
+  const old = (await call("POST", `/__test__/sign-actions/${cid}?mid=ask-old`, { body: [{ type: "reply", label: "回一句", url: "https://hooks.example.com/reply-old" }] })).json?.data ?? {};
+  await call("POST", `/${key}`, { body: { title: "旧通知", id: "ask-old", callback: "https://hooks.example.com/pigeon-events" } });
+  const beforeOld = inbox.length;
+  const oldTap = await tap(M, { message_id: "ask-old", index: 0, actions: old.actions, act_sig: old.act_sig, reply_text: "旧通知上的回话" });
+  check("★ 群里点旧通知上的 reply → 403，reason group_reply_disabled", oldTap.status === 403 && oldTap.json?.data?.reason === "group_reply_disabled", JSON.stringify(oldTap.json));
+  const oldAfter = inbox.slice(beforeOld);
+  check("★ 被拒的回话哪儿都没去：没有代发、没有回调、没有广播", oldAfter.length === 0 && !oldAfter.some((e) => e.body.includes("旧通知上的回话")), oldAfter.map((e) => `${e.host}${e.path}`).join(", "));
+  const oldReceipt = (await call("GET", `/${key}/receipt/ask-old`)).json?.data ?? {};
+  check("★ 回执里没有这次回话", (oldReceipt.actions ?? []).length === 0, JSON.stringify(oldReceipt));
+  const groupCasts = inbox.filter((e) => e.host.endsWith("push.apple.com") && e.body.includes("action_by"));
+  check("群里的广播从不带回复原文", groupCasts.length > 0 && groupCasts.every((e) => !e.body.includes("十分钟") && !e.body.includes("旧通知上的回话")), String(groupCasts.length));
+
+  console.log("\n★ 通道变成群组之后：默认的「回一句」按钮投递时去掉，推送照常");
+  const dfltR = await as(R)("PATCH", `/account/${R.id}/channels/${rcid}`, { defaults: { actions: "回一句=reply; 收到" } });
+  check("个人通道设带 reply 的默认按钮 → 200", dfltR.status === 200, JSON.stringify(dfltR.json?.message));
+  const toGroup = await as(R)("PATCH", `/account/${R.id}/channels/${rcid}`, { group: true });
+  check("把这个通道设成群组 → 200（已有的默认按钮不挡转换）", toGroup.status === 200, JSON.stringify(toGroup.json?.message));
+  const converted = await call("POST", `/${rkey}`, { body: { title: "转成群之后", id: "conv-1" } });
+  const cp = apnsTo(R.token, (pl) => pl.id === "conv-1")[0]?.payload ?? {};
+  check(
+    "★ 默认按钮里的 reply 被去掉、收到留下，warnings 说明",
+    converted.status === 200 && cp.actions === JSON.stringify([{ t: "http", l: "收到" }]) &&
+      (converted.json?.data?.warnings ?? []).includes("「回一句」按钮没加上：群组只接收消息，群里不能回复"),
+    `${converted.status} ${cp.actions} ${JSON.stringify(converted.json?.data?.warnings)}`,
+  );
+  const dfltAgain = await as(R)("PATCH", `/account/${R.id}/channels/${rcid}`, { defaults: { actions: "回一句=reply" } });
+  check("★ 成了群组再设 reply 默认按钮 → 400", dfltAgain.status === 400 && dfltAgain.json?.message === "群组的默认按钮不能带「回一句」：群组只接收消息", JSON.stringify(dfltAgain.json?.message));
 
   console.log("\n★ 代发的边界：跳转、出错、GET、超时");
   await call("POST", `/${key}`, {

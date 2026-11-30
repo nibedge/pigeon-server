@@ -6,7 +6,7 @@ import { contactListEn } from "./support.en";
 
 /** Keep the data inventory, retention periods, and limits in sync with privacy.ts. */
 export function privacyPageEn(host: string, contact: Contact = CONTACT): string {
-  const updated = "2026-11-10";
+  const updated = "2026-12-01";
   const site = escapeHtml(host);
   const operator = contact.operator
     ? `<h2>Who handles your information</h2>
@@ -57,7 +57,7 @@ ${operator}<h2>What we store</h2>
     </tr>
     <tr>
       <td><strong>Display name (optional)</strong></td>
-      <td>The name you choose is used only in groups: member lists, showing who is handling a message, messages you send when the owner allows member messages, and notifications telling the owner who joined. Invitation pages for groups you create display your name to anyone with the invitation link. Without a name, you appear with a default member label followed by the last four characters of your account id.</td>
+      <td>The name you choose is used only in groups: member lists, showing who is handling a message, and notifications telling the owner who joined. Invitation pages for groups you create display your name to anyone with the invitation link. Without a name, you appear with a default member label followed by the last four characters of your account id.</td>
     </tr>
     <tr>
       <td><strong>Personal preferences</strong></td>
@@ -100,7 +100,7 @@ ${operator}<h2>What we store</h2>
   <tbody>
     <tr>
       <td><strong>Channel settings</strong></td>
-      <td>The name, icon, default push parameters (which may include a callback URL, notification actions, and whether to use Live Activities), quiet hours, deduplication window, encrypted-only setting, and whether members may send messages. Push totals and the most recent push time help identify noisy sources. Deleted when the channel is deleted.</td>
+      <td>The name, icon, default push parameters (which may include a callback URL, notification actions, and whether to use Live Activities), quiet hours, deduplication window and encrypted-only setting. Push totals and the most recent push time help identify noisy sources. Deleted when the channel is deleted.</td>
     </tr>
     <tr>
       <td><strong>Sender tokens (optional)</strong></td>

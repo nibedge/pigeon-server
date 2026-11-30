@@ -371,18 +371,7 @@ node pigeon-send.mjs https://nfo.im/{key} --delete --id db-01    # 撤回：只�
 
 一个通道可以邀请别人一起接收。只有创建者能看到推送地址、改设置、管成员 —— 成员调管理接口一律 403，接口和推送里都拿不到地址。邀请码 8 位、7 天有效，加入前必须确认。群组通知带「我来处理」按钮：第一个认领的人会广播给所有人，各人的原通知被原地替换成「某某 正在处理」。认领管到这件事结束：同一个 `id` 推来 `status=resolved` 或被撤回之后，下次再触发要重新有人接手；同一次触发的重发（没写 `status` 或仍是 `firing`）不会把认领清掉。
 
-**成员发消息**：群主可以打开「允许成员发消息」（`PATCH /account/{id}/channels/{cid}` 带 `"member_send": true`，默认关；通道视图里有 `"member_send": true`，成员也看得到），成员就能在 App 里往群里发一句话；群主自己随时能发：
-
-```
-POST /account/{id}/channels/{cid}/messages
-{"title"?: "…", "body": "…", "level"?: "passive" | "active" | "timeSensitive"}
-```
-
-- 只有标题（100 字以内）、正文（1000 字以内）、级别，最高到时效性，不能是 `critical`；只收加密的群改交 `ciphertext` 和 `iv`
-- 通道的默认参数不垫底（那是给集成配的，比如一律重复提醒），没有链接、图片、重复提醒
-- 群里的违禁词过滤、只收加密、停用、每个通道每分钟 60 条照样管；每个人每分钟最多 20 条
-- 推出去的 payload 带 `sender`（发消息的人的显示名）；没写标题时标题就是这个名字。发消息的人自己的设备静默收下，只进历史
-- 成员没开放 → 403「群主没有开放成员发消息」；响应 `{"id", "delivered", "devices", "warnings", …}`，`delivered` 和 `devices` 里含发消息的人自己的设备
+**群组只接收**：群里的消息都来自推送地址和[发送令牌](#发送令牌)，谁都不能在 App 里往群里发消息。旧版 App 还留着的「允许成员发消息」（`PATCH` 带 `"member_send": true`）和 `POST /account/{id}/channels/{cid}/messages` 已停用，一律回 403，`data.reason` 为 `group_messages_retired`。
 
 **接收者自己说了算**：群主定的是「这条消息长什么样」，每个接收者还可以按自己的意思调，存在账号的偏好里（`PATCH /account/{id}` 的 `prefs_patch`，逐条合并）：
 

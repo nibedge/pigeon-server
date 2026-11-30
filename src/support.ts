@@ -50,7 +50,7 @@ export function contactList(contact: Contact = CONTACT): string {
  * 写进这里的每条路径都要在 App 里真的找得到 —— 审核员会照着点。没有脚本，CSP 按 script-src 'none' 出
  */
 export function supportPage(host: string, contact: Contact = CONTACT): string {
-  const updated = "2026-11-10";
+  const updated = "2026-12-01";
   const site = escapeHtml(host);
 
   return `<!doctype html>
@@ -98,7 +98,7 @@ ${pageMeta(host, "/support", "帮助与支持 — Pigeon", "收不到通知、�
 <p>这台设备还没有这个通道的密钥。自己的通道：确认这台设备和建通道的那台用的是同一个 iCloud 钥匙串，或者扫码配对。加密的群：要用群主发来的完整邀请链接加入 —— 群密钥只在链接里，只输邀请码拿不到。</p>
 
 <h3>群里的成员能发消息吗</h3>
-<p>默认只能接收。群主打开「允许成员发消息」后，成员可以在 App 的群消息页里发送消息；成员仍看不到推送地址，也不能修改群设置。群主自己随时能发，并对通道内容负责。</p>
+<p>不能。群组只接收：群里的消息都来自群主的推送地址和发送令牌，比如脚本、监控。成员可以点「我来处理」、点通知上的按钮，也可以举报这个群、屏蔽群主；看不到推送地址，也不能修改群设置。群主对通道内容负责。</p>
 
 <h3>重复提醒怎么停</h3>
 <p>点通知上的「知道了」或「我来处理」；或者用同一个 id 再推一条 <code>status=resolved</code>，例如<code>curl https://${site}/{key} -d id=db-01 -d status=resolved --data-urlencode "body=已恢复"</code>。最长提醒一小时。</p>

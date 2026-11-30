@@ -206,8 +206,58 @@ check("入群后的成员读回调密钥 → 403（只有创建者能看）", (a
   const ok0 = await post(M, { message_id: mid, index: 0, actions: signed.actions, act_sig: signed.act_sig });
   check("成员 + 正确凭据点 http（无 url，只回报）→ 200 {ok:true}", ok0.status === 200 && ok0.json?.data?.ok === true, JSON.stringify(ok0.json));
 
+  // 群组只接收消息：旧通知、旧版 App 上还点得到「回一句」，服务端拒掉，回复的文字哪儿都不去
   const reply = await post(M, { message_id: mid, index: 1, actions: signed.actions, act_sig: signed.act_sig, reply_text: "我在看" });
-  check("成员点 reply 带回复 → 200", reply.status === 200, JSON.stringify(reply.json));
+  check("★ 成员在群里点 reply → 403，reason group_reply_disabled", reply.status === 403 && reply.json?.data?.reason === "group_reply_disabled" && /群组只接收消息/.test(reply.json?.message ?? ""), JSON.stringify(reply.json));
+  const ownerReply = await post(O, { message_id: mid, index: 1, actions: signed.actions, act_sig: signed.act_sig, reply_text: "群主也不行" });
+  check("★ 群主在群里点 reply 同样 → 403", ownerReply.status === 403 && ownerReply.json?.data?.reason === "group_reply_disabled", JSON.stringify(ownerReply.json));
+  const forged = await post(M, { message_id: mid, index: 1, actions: signed.actions, act_sig: "AAAABBBBCCCCDDDDEEEEFFFF", reply_text: "x" });
+  check("凭据不对的 reply 照旧按凭据拒（403，不说群组）", forged.status === 403 && forged.json?.data?.reason === undefined, JSON.stringify(forged.json));
+}
+
+console.log("\n★ 群组不带「回一句」：推送照收，默认按钮当场回绝");
+{
+  const pushed = await call("POST", `/${key}`, { body: { title: "群里要人回话", id: "grp-reply-1", actions: "回一句=reply; 收到" } });
+  check("★ 推到群组带 reply → 不回 400（推送照常，只去掉这个按钮）", pushed.status !== 400, `${pushed.status} ${JSON.stringify(pushed.json?.message)}`);
+  const patch = (body) => byO("PATCH", `/account/${O.id}/channels/${cid}`, body);
+  const dflt = await patch({ defaults: { actions: "回一句=reply; 收到" } });
+  check("★ 群组设带 reply 的默认按钮 → 400，说清楚为什么", dflt.status === 400 && dflt.json?.message === "群组的默认按钮不能带「回一句」：群组只接收消息", JSON.stringify(dflt.json?.message));
+  const json = await patch({ defaults: { actions: [{ type: "reply", label: "回话", url: "https://hooks.example.com/r" }] } });
+  check("写成 JSON 数组的 reply 默认按钮同样 → 400", json.status === 400, JSON.stringify(json.json?.message));
+  const fine = await patch({ defaults: { actions: "收到; 查看=https://a.example.com" } });
+  check("群组的其他默认按钮照收 → 200", fine.status === 200, JSON.stringify(fine.json?.message));
+  await patch({ defaults: { actions: null } });
+  const P = await newAccount("自己用");
+  const personal = await as(P)("PATCH", `/account/${P.id}/channels/${P.channel.id}`, { defaults: { actions: "回一句=reply" } });
+  check("个人通道设 reply 默认按钮照收 → 200", personal.status === 200, JSON.stringify(personal.json?.message));
+  const Q = await newAccount("转群");
+  const both = await as(Q)("PATCH", `/account/${Q.id}/channels/${Q.channel.id}`, { group: true, defaults: { actions: "回一句=reply" } });
+  check("★ 同一个请求里设成群组、又设 reply 默认按钮 → 400", both.status === 400 && /回一句/.test(both.json?.message ?? ""), JSON.stringify(both.json?.message));
+  const qView = (await as(Q)("GET", `/account/${Q.id}`)).json?.data?.channels?.find((c) => c.id === Q.channel.id);
+  check("被拒的请求什么也没改：还是个人通道", qView && qView.group !== true, JSON.stringify(qView));
+
+  // 个人通道时存下的「回一句」默认按钮，转成群组之后：App 存级别、铃声时会把整份默认值原样带回来，不能因此什么都存不了
+  const R = await newAccount("老默认");
+  const rPatch = (body) => as(R)("PATCH", `/account/${R.id}/channels/${R.channel.id}`, body);
+  check("个人通道时设上 reply 默认按钮 → 200", (await rPatch({ defaults: { actions: "回一句=reply; 收到" } })).status === 200);
+  check("再设成群组 → 200", (await rPatch({ group: true })).status === 200);
+  const resend = await rPatch({ defaults: { actions: "回一句=reply; 收到", level: "timeSensitive" } });
+  check("★ 原样带回旧的默认按钮、改别的设置 → 200（投递时照样去掉「回一句」）", resend.status === 200, JSON.stringify(resend.json?.message));
+  const changed = await rPatch({ defaults: { actions: "回一句=reply; 收到; 查看" } });
+  check("★ 改了默认按钮、里面还带 reply → 400", changed.status === 400 && /回一句/.test(changed.json?.message ?? ""), JSON.stringify(changed.json?.message));
+}
+
+console.log("\n★ 个人通道：「回一句」照常可用");
+{
+  const P = await newAccount("赵六");
+  const pmid = "solo-reply-1";
+  const psigned = await sign(P.channel.id, pmid, [{ type: "reply", label: "回一句" }, { type: "http", label: "收到" }]);
+  check("签名预言机给出个人通道的 actions 和 act_sig", psigned?.actions && psigned?.act_sig, JSON.stringify(psigned));
+  const tapped = await as(P)("POST", `/account/${P.id}/channels/${P.channel.id}/actions`, { message_id: pmid, index: 0, actions: psigned.actions, act_sig: psigned.act_sig, reply_text: "马上处理" });
+  check("★ 创建者在自己的个人通道点 reply → 200 {ok:true}", tapped.status === 200 && tapped.json?.data?.ok === true, JSON.stringify(tapped.json));
+  const r = await call("GET", `/${P.channel.key}/receipt/${pmid}`);
+  const acts = r.json?.data?.actions ?? [];
+  check("★ 回执记下这句回复", r.status === 200 && acts.length === 1 && acts[0].type === "reply" && acts[0].reply === "马上处理" && acts[0].by === "赵六", JSON.stringify(r.json?.data));
 }
 
 console.log("\n★ 回执：谁认领、点过哪些按钮");
@@ -215,8 +265,8 @@ console.log("\n★ 回执：谁认领、点过哪些按钮");
   const r = await call("GET", `/${key}/receipt/act-1`);
   check("GET 回执 → 200", r.status === 200, JSON.stringify(r.json?.message));
   const actions = r.json?.data?.actions ?? [];
-  check("记下了两次按钮动作（回滚 + 回一句）", actions.length === 2, JSON.stringify(actions.map((a) => a.label)));
-  check("回复文字记进回执", actions.some((a) => a.type === "reply" && a.reply === "我在看"), JSON.stringify(actions));
+  check("★ 只记下一次按钮动作（回滚）：群里的「回一句」被拒，不进回执", actions.length === 1 && actions[0].type === "http" && actions[0].label === "回滚", JSON.stringify(actions.map((a) => a.label)));
+  check("★ 群里写的回复文字没有进回执", !actions.some((a) => a.type === "reply" || a.reply !== undefined), JSON.stringify(actions));
   check("还没人认领 → acked_by 为 null", r.json?.data?.acked_by === null, JSON.stringify(r.json?.data));
 
   // 认领它

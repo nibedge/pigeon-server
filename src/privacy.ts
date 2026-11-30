@@ -38,7 +38,7 @@ import { CONTACT, contactList, SOURCE_URL, type Contact } from "./support";
  * 隐私政策与实现不符既是合规问题，也是最容易在版本迭代中悄悄失真的一类文档。
  */
 export function privacyPage(host: string, contact: Contact = CONTACT): string {
-  const updated = "2026-11-10";
+  const updated = "2026-12-01";
   const site = escapeHtml(host);
   // 个人信息处理者是谁。运营者还没定（见 support.ts 的 CONTACT），定了这一节才出现，不编一个出来
   const operator = contact.operator
@@ -90,7 +90,7 @@ ${operator}<h2>我们保存什么</h2>
     </tr>
     <tr>
       <td><strong>显示名（可选）</strong></td>
-      <td>你给自己起的名字，只在群组里用：成员名单、「谁在处理这条消息」、你在群里发的消息上（群主允许成员发消息时）、你加入群组时告诉群主「某某加入了群组」。你建的群，邀请页上会显示你的显示名 —— 拿到邀请链接的人都看得到。不设就显示「成员·账号 id 后四位」。</td>
+      <td>你给自己起的名字，只在群组里用：成员名单、「谁在处理这条消息」、你加入群组时告诉群主「某某加入了群组」。你建的群，邀请页上会显示你的显示名 —— 拿到邀请链接的人都看得到。不设就显示「成员·账号 id 后四位」。</td>
     </tr>
     <tr>
       <td><strong>个人偏好</strong></td>
@@ -133,7 +133,7 @@ ${operator}<h2>我们保存什么</h2>
   <tbody>
     <tr>
       <td><strong>通道设置</strong></td>
-      <td>通道名称、图标、默认推送参数（其中可以有默认的回调地址、通知按钮、是否用实时活动显示）、免打扰时段、去重窗口、是否只收加密消息、是否允许成员发消息；累计推送条数和最近一次推送的时刻，用来看哪个来源最吵。删除通道时删除。</td>
+      <td>通道名称、图标、默认推送参数（其中可以有默认的回调地址、通知按钮、是否用实时活动显示）、免打扰时段、去重窗口、是否只收加密消息；累计推送条数和最近一次推送的时刻，用来看哪个来源最吵。删除通道时删除。</td>
     </tr>
     <tr>
       <td><strong>发送令牌（可选）</strong></td>
