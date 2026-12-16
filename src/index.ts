@@ -28,12 +28,12 @@ import { routeOutboundForTests } from "./testoutbound";
 import { SENDER_SCRIPT } from "./generated/sender";
 import { WRAPPER_SCRIPT } from "./generated/wrapper";
 import { invitePage, rateLimitedInvitePage } from "./invite";
-import { plaintextRejection, suspensionRejection } from "./policy";
+import { connectPage } from "./connect";
+import { plaintextNotes, plaintextRejection, suspensionRejection } from "./policy";
 import { isPreviewRequest } from "./preview";
-import { publicDocsRedirect, publicPageResponse } from "./publicsite";
+import { publicDocsRedirect, publicPageResponse, siteLanguage } from "./publicsite";
 import {
   allowKeyMiss,
-  allowPush,
   BATCH_BUDGET,
   batchCost,
   collectRequest,
@@ -45,10 +45,13 @@ import {
   MAX_BATCH_KEYS,
   OVER_BUDGET_MESSAGE,
   paramsFromJson,
+  pushGate,
+  rawPathText,
   reportFields,
   RETRACT_NEEDS_ID,
   throttledMessage,
   withDefaults,
+  type DeliverOptions,
 } from "./push";
 import { rateLimited } from "./ratelimit";
 import { isOwnOutbound } from "./receipts";
@@ -79,6 +82,7 @@ import {
   handleRevokeAllInvites,
   handleRevokeInvite,
   handleRotateKey,
+  handleRotateE2eKey,
   handleSetWrappedKey,
   handleUnban,
   handleUnblock,
@@ -93,6 +97,7 @@ import { handleCheckWatch, handlePatchWatch, handleWatchHistory } from "./routes
 import { handleTokenPage, handleTokens } from "./routes/tokens";
 import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal, type Sender } from "./tokens";
 import { handleActivityStartToken, handleActivityToken } from "./routes/live";
+import { handleMissed, handleReceived } from "./routes/missed";
 import { handleHook } from "./routes/hook";
 import { handleMcp } from "./routes/mcp";
 import { handleRobotMirror, handleRobotPush, peekRobotBody } from "./routes/robot";
@@ -110,7 +115,7 @@ import type { Env } from "./types";
  * 新加一条第一段路径的接口，两边都要加，不然它会被当成 key 去查、回一句「key 不存在」
  */
 const RESERVED = new Set([
-  "account", "push", "ping", "healthz", "info", "hook", "i", "tools", "hb", "send", "s", "mcp",
+  "account", "push", "ping", "healthz", "info", "hook", "i", "tools", "hb", "send", "s", "mcp", "connect",
   "favicon.ico", "favicon.png", "apple-touch-icon.png",
   "robots.txt", "sitemap.xml", "privacy", "terms", "support", "docs", "static", "__test__", ".well-known",
   // 群机器人的兼容地址（见 routes/robot.ts）
@@ -199,6 +204,36 @@ function missingKey(url: URL): Response {
   return fail(400, `地址少了 key，应为 https://${url.host}/{key}`);
 }
 
+/**
+ * 路径式推送的 key 之后的各段，保留空段（「https://」中间那段，见 push.ts pathFields）。
+ * 末尾的「/」不算一段，末尾的 .send 去掉 —— 和按 / 切开、去掉空段的那一份规则一致
+ */
+function pushPathText(url: URL): string[] {
+  const raw = rawPathText(url.pathname);
+  while (raw.length > 0 && raw.at(-1) === "") raw.pop();
+  return raw.length > 0 ? stripSendSuffix(raw) : raw;
+}
+
+/** 回应之后再做的事（推送统计、失效 token 的墓碑）交给运行时；没有 ctx（测试直接调 fetch）就当场做完 */
+type Defer = DeliverOptions["defer"];
+
+function deferWith(ctx?: ExecutionContext): Defer {
+  // 测试会传一个空对象当 ctx：没有 waitUntil 就当场做
+  return typeof ctx?.waitUntil === "function" ? (work) => ctx.waitUntil(work) : undefined;
+}
+
+/**
+ * 推送响应带 Server-Timing：deliver 是从开始投递到 APNs 全部回话用了多少毫秒，total 是从收下请求算起。
+ * 发送方在浏览器开发者工具、curl -v 里就看得到慢在哪一段。只有时长，不带任何内容
+ */
+function withTiming(res: Response, startedAt: number, deliverMs?: number): Response {
+  const total = Date.now() - startedAt;
+  const parts = [...(deliverMs === undefined ? [] : [`deliver;dur=${deliverMs};desc="APNs"`]), `total;dur=${total}`];
+  res.headers.set("server-timing", parts.join(", "));
+  res.headers.set("timing-allow-origin", "*");
+  return res;
+}
+
 interface BatchOutcome {
   key: string;
   id?: string;
@@ -252,7 +287,8 @@ async function resolveBatch(
  * 参数和路径式推送同一套解析（别名、开关、markdown），每个 key 各自合上自己通道的默认值、各自检查。
  * 被去重压掉的算收下了，不算失败 —— 和路径式一样：回 4xx 的话发送方会一直重试，越重试越重复。
  */
-async function handleJsonPush(request: Request, env: Env): Promise<Response> {
+async function handleJsonPush(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  const startedAt = Date.now();
   // 自建实例的域名：按钮和回调地址不能指回 Pigeon 自己（见 actions.ts urlProblem）
   const host = new URL(request.url).host;
   let payload: Record<string, unknown>;
@@ -299,7 +335,8 @@ async function handleJsonPush(request: Request, env: Env): Promise<Response> {
       // 发送令牌自己的关卡：停用、每分钟上限（见 tokens.ts）。用 key 推的直接放过
       const refused = await senderRefusal(env, found);
       if (refused) return failed(key, refused.message, refused.status === 429 ? "limited" : "other");
-      if (!(await allowPush(env, channel, recipients))) return failed(key, throttledMessage(channel), "limited");
+      const gate = await pushGate(env, channel, recipients);
+      if (gate === "hard") return failed(key, throttledMessage(channel, Boolean(env.RL_PUSH_HARD)), "limited");
 
       const limited = limitToToken(withDefaults(channel, own), found.token);
       const merged = limited.params;
@@ -314,8 +351,12 @@ async function handleJsonPush(request: Request, env: Env): Promise<Response> {
       const blocked = await contentRejection(env, channel, merged);
       if (blocked) return failed(key, blocked);
 
-      const report = await deliver(env, channel, recipients, merged, senderOptions(found.token, channel));
-      report.warnings = [...limited.warnings, ...(report.warnings ?? [])];
+      const report = await deliver(env, channel, recipients, merged, {
+        ...senderOptions(found.token, channel),
+        ...(gate === "soft" ? { throttled: true } : {}),
+        defer: deferWith(ctx),
+      });
+      report.warnings = [...limited.warnings, ...plaintextNotes(channel, own), ...(report.warnings ?? [])];
       if (report.rejection) return failed(key, report.rejection.message, "tooLarge");
       const common = {
         key,
@@ -356,12 +397,12 @@ async function handleJsonPush(request: Request, env: Env): Promise<Response> {
     return fail(400, `全部推送失败：${first}`, outcomes);
   }
   const allSuppressed = outcomes.every((o) => o.suppressed);
-  return ok({
+  return withTiming(ok({
     delivered,
     results: outcomes,
     ignored: ignoredParams(own),
     ...(allSuppressed ? { suppressed: "duplicate" } : {}),
-  });
+  }), startedAt);
 }
 
 /**
@@ -374,7 +415,9 @@ async function handlePathPush(
   url: URL,
   key: string,
   pathText: string[],
+  ctx?: ExecutionContext,
 ): Promise<Response> {
+  const startedAt = Date.now();
   if (isPreviewRequest(request)) return previewSkipped();
   // 声明的长度已经超了：连 KV 都不必查
   if (declaredTooLarge(request)) return bodyTooLarge();
@@ -391,8 +434,9 @@ async function handlePathPush(
   if (suspended) return fail(403, suspended);
   const refused = await senderRefusal(env, resolved);
   if (refused) return refused.status === 429 ? rateLimited(refused.message) : fail(refused.status, refused.message);
-  // 限流放在读请求体之前：失控的脚本连请求体都不必读
-  if (!(await allowPush(env, channel, recipients))) return rateLimited(throttledMessage(channel));
+  // 限流放在读请求体之前：失控的脚本连请求体都不必读。超过软上限的照收、静默送达（见 push.ts pushGate）
+  const gate = await pushGate(env, channel, recipients);
+  if (gate === "hard") return rateLimited(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
 
   let collected;
   try {
@@ -419,35 +463,42 @@ async function handlePathPush(
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return fail(400, blocked);
 
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
+  const deliverStarted = Date.now();
+  const report = await deliver(env, channel, recipients, params, {
+    ...senderOptions(resolved.token, channel),
+    ...(gate === "soft" ? { throttled: true } : {}),
+    defer: deferWith(ctx),
+  });
+  const deliverMs = Date.now() - deliverStarted;
+  const timed = (res: Response) => withTiming(res, startedAt, deliverMs);
   const { results, delivered } = report;
   // 解析请求时的提示排在前面：它们说的是「你发来的东西」，截断之类说的是「推出去的样子」
-  report.warnings = [...warnings, ...limited.warnings, ...(report.warnings ?? [])];
+  report.warnings = [...warnings, ...limited.warnings, ...plaintextNotes(channel, own), ...(report.warnings ?? [])];
   // 别家推送服务特有的参数（见 compat/params.ts）也列进去
   const ignored = [...ignoredParams(own), ...collected.ignored];
 
   if (report.rejection) {
     const { status, message, bytes, limit } = report.rejection;
-    return fail(status, message, { bytes, limit });
+    return timed(fail(status, message, { bytes, limit }));
   }
   // 被去重压掉也算收下了 —— 回 4xx 的话发送方会一直重试，越重试越重复
   if (report.suppressed) {
-    return ok({ suppressed: "duplicate", channel: channel.name, ...reportFields(report, ignored) });
+    return timed(ok({ suppressed: "duplicate", channel: channel.name, ...reportFields(report, ignored) }));
   }
   if (results.length === 0) {
-    return fail(410, "这个通道下没有可用设备，请在 App 里重新注册");
+    return timed(fail(410, "这个通道下没有可用设备，请在 App 里重新注册"));
   }
   if (delivered === 0) {
     // 失败时也回带尝试了几台设备 —— 群组推送失败时，知道「推了几个人」是排查的第一步。
     // 状态码按责任归类（设备失效 410、服务端或 Apple 的问题 502），原始 reason 附在 data 里
     const failure = explainFailures(results);
-    return fail(failure.status, failure.message, {
+    return timed(fail(failure.status, failure.message, {
       devices: results.length,
       reason: failure.reason,
       ...reportFields(report, ignored),
-    });
+    }));
   }
-  return ok({
+  return timed(ok({
     ...reportFields(report, ignored),
     delivered,
     devices: results.length,
@@ -457,7 +508,7 @@ async function handlePathPush(
     ...(report.muted ? { muted: report.muted } : {}),
     // 排上了重复提醒：隔几分钟、提醒到几点、消息 id（带同一个 id 推 status=resolved 可以提前停）
     ...(report.repeat ? { repeat: report.repeat } : {}),
-  });
+  }));
 }
 
 /**
@@ -473,11 +524,14 @@ async function handlePathPush(
  *   POST   /account/{id}/devices
  *   DELETE /account/{id}/devices/{token}
  *   PUT    /account/{id}/devices/{token}/activity-start-token  实时活动的开始令牌（DELETE 删掉），见 routes/live.ts
+ *   GET    /account/{id}/devices/{token}/missed?since=…     离线补收：取离线期间漏掉的（PUT 打开、DELETE 关掉），见 routes/missed.ts
+ *   POST   /account/{id}/devices/{token}/received           离线补收：报「收到了」，服务端删掉存着的那份
  *   PUT    /account/{id}/activities/{cid}/{mid}               某件事的实时活动在这台设备上的更新令牌
  *   POST   /account/{id}/channels
  *   PATCH  /account/{id}/channels/{cid}                 仅创建者
  *   DELETE /account/{id}/channels/{cid}                 创建者=删除，成员=退出
  *   POST   /account/{id}/channels/{cid}/key             换 key，仅创建者
+ *   POST   /account/{id}/channels/{cid}/e2e             换端到端加密密钥（版本号加一，群组附上给成员的包裹），仅创建者
  *   POST   /account/{id}/channels/{cid}/invites         生成邀请码，仅创建者
  *   GET    /account/{id}/channels/{cid}/invites         还有效的邀请，仅创建者
  *   DELETE /account/{id}/channels/{cid}/invites         作废全部邀请，仅创建者
@@ -568,6 +622,8 @@ async function routeAccount(
       return handleAddDevice(request, env, id);
     }
     if (sub === "activity-start-token") return handleActivityStartToken(request, env, id, target);
+    if (sub === "missed") return handleMissed(request, env, id, target);
+    if (sub === "received") return handleReceived(request, env, id, target);
     if (method !== "DELETE") return fail(405, "只支持 DELETE");
     return handleRemoveDevice(request, env, id, target);
   }
@@ -628,6 +684,10 @@ async function routeAccount(
     if (sub === "key") {
       if (method !== "POST") return fail(405, "只支持 POST");
       return handleRotateKey(request, env, id, target);
+    }
+    if (sub === "e2e") {
+      if (method !== "POST") return fail(405, "只支持 POST");
+      return handleRotateE2eKey(request, env, id, target);
     }
     if (sub === "invites") {
       if (!subTarget) {
@@ -695,7 +755,7 @@ const app = {
     ctx.waitUntil(runCron(env, event.cron, now));
   },
 
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const plaintext = plaintextResponse(request, url, url.pathname.split("/").filter(Boolean)[0]);
     if (plaintext) return plaintext;
@@ -722,7 +782,7 @@ const app = {
     if (!head) {
       // 推送 key 也可以放在 Authorization: Bearer 里，地址就只剩根路径
       const bearer = bearerKey(request);
-      if (bearer) return withCors(await handlePathPush(request, env, url, bearer, []));
+      if (bearer) return withCors(await handlePathPush(request, env, url, bearer, [], ctx));
       if (request.method === "GET" || request.method === "HEAD") return publicPageResponse(request, url, "/");
       // 原先落到落地页上：POST 回一整页 HTML，脚本只看到 200，以为推成功了
       return withCors(missingKey(url));
@@ -768,14 +828,33 @@ const app = {
         if (segments.length > 1) return withCors(fail(404, "没有这个页面"));
         return publicPageResponse(request, url, "/support");
 
-      // 网页发送页。推送 key 在链接 # 之后，服务器看不到；页面本身不含任何 key，可以照常缓存
-      case "send":
+      // 网页发送页。推送 key 在链接 # 之后，服务器看不到；页面本身不含任何 key。
+      // 中文、英文按浏览器的语言（?lang= 优先）；协商出来的语言不让共享缓存存，写明了 ?lang= 的照常缓存
+      case "send": {
         if (segments.length > 1) return withCors(fail(404, "没有这个页面"));
-        return html(sendPage(url.host), 200, PAGE_CACHE, [await scriptHash(SEND_SCRIPT)]);
+        const language = siteLanguage(request, url);
+        const explicit = url.searchParams.has("lang");
+        const res = html(sendPage(url.host, language), 200, explicit ? PAGE_CACHE : "private, max-age=0, must-revalidate", [await scriptHash(SEND_SCRIPT)]);
+        res.headers.set("content-language", language === "en" ? "en" : "zh-CN");
+        res.headers.set("vary", "Accept-Language");
+        return res;
+      }
 
       // 发送令牌的网页：只能发通知。令牌在路径里，页面先写明发给哪个通道（见 tokenpage.ts）
       case "s":
         return handleTokenPage(request, env, url, segments);
+
+      // 第三方工具的「连接 Pigeon」：装了 App 的手机由通用链接直接进 App，走到这里的是没装、或者在电脑上打开的（见 connect.ts）。
+      // 查询串是工具写的：原样转交给 pigeon://connect，页面上只显示转义过的工具名。不缓存、不设 Cookie
+      case "connect": {
+        if (segments.length > 1) return withCors(fail(404, "没有这个页面"));
+        if (request.method !== "GET" && request.method !== "HEAD") return withCors(fail(405, "/connect 只接受 GET"));
+        const language = siteLanguage(request, url);
+        const res = html(connectPage(url.host, url.search.replace(/^\?/, ""), language, request.headers.get("user-agent") ?? ""), 200, "no-store");
+        res.headers.set("content-language", language === "en" ? "en" : "zh-CN");
+        res.headers.set("vary", "Accept-Language");
+        return res;
+      }
 
       // 心跳报到：定时任务跑完 curl 一下 /hb/{id}，失败了打 /hb/{id}/fail
       case "hb": {
@@ -862,8 +941,10 @@ const app = {
       // 群组邀请落地页。不缓存：邀请会过期、群会被删、人数会变
       case "i": {
         // 与 App 里的预览、加入共用一个按 IP 的计数：网页上同样能挨个试邀请码
+        // 中文、英文按浏览器的语言（?lang= 优先），和公开页面同一套（见 publicsite.ts）
+        const language = siteLanguage(request, url);
         if (!(await allowIp(env.RL_IP, request, "invite"))) {
-          const limited = rateLimitedInvitePage(url.host);
+          const limited = rateLimitedInvitePage(url.host, language);
           const res = html(limited.html, limited.status, "no-store");
           res.headers.set("retry-after", String(RATE_WINDOW_SECONDS));
           return res;
@@ -876,9 +957,13 @@ const app = {
         const owner = channel ? await getAccount(env, channel.ownerId) : null;
         const page = invitePage(url.host, invite?.code ?? "", invite, channel, owner ? displayName(owner) : undefined, {
           userAgent: request.headers.get("user-agent") ?? "",
+          language,
         });
         const hashes = await Promise.all((page.scripts ?? []).map(scriptHash));
-        return html(page.html, page.status, "no-store", hashes);
+        const res = html(page.html, page.status, "no-store", hashes);
+        res.headers.set("content-language", language === "en" ? "en" : "zh-CN");
+        res.headers.set("vary", "Accept-Language");
+        return res;
       }
 
       case "account":
@@ -886,7 +971,7 @@ const app = {
 
       case "push":
         if (request.method !== "POST") return withCors(fail(405, "/push 只接受 POST"));
-        return withCors(await handleJsonPush(request, env));
+        return withCors(await handleJsonPush(request, env, ctx));
 
       // 群机器人的兼容地址：只能填完整机器人地址的工具，把域名换成这里就行（见 routes/robot.ts）
       case "cgi-bin":
@@ -923,7 +1008,8 @@ const app = {
     const peeked = pathText.length === 0 ? await peekRobotBody(request) : { request };
     if (peeked instanceof Response) return withCors(peeked);
     if (peeked.robot) return withCors(await handleRobotPush(peeked.request, env, url, key, peeked.robot));
-    return withCors(await handlePathPush(peeked.request, env, url, key, pathText));
+    // 推送用原样的各段（保留「//」）：正文里没编码的网址拼得回来（见 push.ts pathFields）
+    return withCors(await handlePathPush(peeked.request, env, url, key, pushPathText(url), ctx));
   },
 };
 
@@ -935,16 +1021,16 @@ export default {
    * 原先直接抛给运行时，App 和发送方拿到的是一张 1101 错误页 —— 解析不了，也看不出该不该重试。
    * 日志只记异常本身，不记路径：路径式推送的路径里就是推送 key。
    */
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     routeOutboundForTests(env);
     try {
       if (env.DEPLOYMENT_REGION === "mainland" && !env.SECURITY) throw new SecurityUnavailable();
       const context = env.SECURITY_CONTEXT;
       const pathname = new URL(request.url).pathname;
-      const publicRead = !request.headers.has("authorization") && ["GET", "HEAD", "OPTIONS"].includes(request.method) && ["/", "/healthz", "/ping", "/info", "/privacy", "/terms", "/support", "/service-capabilities", "/.well-known/apple-app-site-association", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"].includes(pathname);
+      const publicRead = !request.headers.has("authorization") && ["GET", "HEAD", "OPTIONS"].includes(request.method) && ["/", "/healthz", "/ping", "/info", "/privacy", "/terms", "/support", "/service-capabilities", "/.well-known/apple-app-site-association", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/connect"].includes(pathname);
       if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: "started" }, context);
       const special = env.SECURITY ? await env.SECURITY.handleRequest(request, context) : null;
-      const response = special ?? await app.fetch(request, env);
+      const response = special ?? await app.fetch(request, env, ctx);
       if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: response.status < 400 ? "completed" : "denied", accountId: context?.actorId, status: response.status, durationMs: context ? Date.now() - context.startedAt : undefined }, context);
       return response;
     } catch (err) {

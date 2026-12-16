@@ -114,6 +114,23 @@ console.log("\n★ 按钮写错了当场回绝，不推一条没按钮的通知"
   check("普通的请求头照收（非 400）", plainHeader.status !== 400, `${plainHeader.status} ${JSON.stringify(plainHeader.json?.message)}`);
 }
 
+console.log("\n★ open 按钮也收别的 App 的地址（手机自己打开，服务端不去请求）");
+{
+  const bad = (actions) => call("POST", `/${key}`, { body: { title: "x", id: "o", actions } });
+  for (const url of ["shortcuts://run-shortcut?name=%E5%BC%80%E7%81%AF", "tel:10086", "homelab://door/open"]) {
+    const r = await bad([{ type: "open", label: "打开", url }]);
+    check(`★ open → ${url.split(":")[0]}: 照收（非 400）`, r.status !== 400, `${r.status} ${JSON.stringify(r.json?.message)}`);
+  }
+  const short = await bad("拨号=tel:10086; 开灯=shortcuts://run-shortcut?name=x");
+  check("简写里的 tel:、shortcuts:// 也认成 open（非 400）", short.status !== 400, `${short.status} ${JSON.stringify(short.json?.message)}`);
+  for (const url of ["javascript:alert(1)", "data:text/html,hi", "file:///etc/passwd", "http://x.example.com", "ftp://x.example.com"]) {
+    check(`open → ${url.split(":")[0]}: 不收（400）`, (await bad([{ type: "open", label: "打开", url }])).status === 400);
+  }
+  check("open 的别家地址里带账号密码 → 400", (await bad([{ type: "open", label: "打开", url: "homelab://u:p@door.example/x" }])).status === 400);
+  check("★ 代发的 http 按钮照旧只收 https（shortcuts:// → 400）", (await bad([{ type: "http", label: "点", url: "shortcuts://run-shortcut?name=x" }])).status === 400);
+  check("回话的 reply 按钮照旧只收 https（tel: → 400）", (await bad([{ type: "reply", label: "回", url: "tel:10086" }])).status === 400);
+}
+
 console.log("\n★ 信鸽自己发出的代发、回调绕回来：入口直接拒");
 {
   const loop = await call("POST", `/${key}`, { body: { title: "绕回来的回调" }, headers: { "user-agent": "Pigeon-Callback/1" } });

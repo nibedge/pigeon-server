@@ -6,7 +6,7 @@ import { clearAck } from "../db";
 import { suspensionRejection } from "../policy";
 import {
   allowKeyMiss,
-  allowPush,
+  pushGate,
   cancelRepeat,
   deliver,
   KEY_MISS_MESSAGE,
@@ -88,7 +88,9 @@ export async function handleHook(
   const refused = await senderRefusal(env, resolved);
   if (refused) return refused.status === 429 ? rateLimited(refused.message) : fail(refused.status, refused.message);
   // 和路径式推送共用同一份额度：一个通道每分钟最多推这么多，不管从哪个入口进来
-  if (!(await allowPush(env, channel, recipients))) return rateLimited(throttledMessage(channel));
+  // 超过软上限的照收、静默送达（见 push.ts pushGate）
+  const gate = await pushGate(env, channel, recipients);
+  if (gate === "hard") return rateLimited(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
   // 第三方服务不会替你加密，发到这里的必然是明文
   if (channel.policy?.e2eOnly) {
     return fail(400, `这个通道只接受端到端加密的消息，而第三方 webhook 无法加密。请换一个通道，或者在自己的机器上用 ${new URL(request.url).origin}/tools/pigeon-send.mjs 加密后再推`);
@@ -104,7 +106,7 @@ export async function handleHook(
   }
 
   // Alertmanager 一次带一组告警：逐条推、逐条恢复（见 routes/alertmanager.ts）
-  if (adapter.name === "alertmanager") return deliverAlertGroup(env, channel, recipients, body, resolved.token);
+  if (adapter.name === "alertmanager") return deliverAlertGroup(env, channel, recipients, body, resolved.token, gate === "soft");
 
   let rendered;
   try {
@@ -137,7 +139,7 @@ export async function handleHook(
       await clearAck(env, channel.id, id);
     }
   }
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
+  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
   report.warnings = [...limited.warnings, ...(report.warnings ?? [])];
   const { results, delivered } = report;
 

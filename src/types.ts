@@ -30,6 +30,11 @@ export interface Env {
   PIGEON_TEST_OUTBOUND?: string;
   /** 限流绑定（见 wrangler.toml）。本地测试和自建环境可能没有，缺了就不限流 —— 见 ratelimit.ts */
   RL_PUSH?: RateLimiter;
+  /**
+   * 推送的硬上限（见 push.ts pushGate）：超过 RL_PUSH 的软上限之后还放行这么多条、静默送达，再多才回 429。
+   * 没有这个绑定（旧的 wrangler.toml、自建）就照旧：超过软上限直接 429
+   */
+  RL_PUSH_HARD?: RateLimiter;
   RL_IP?: RateLimiter;
   RL_ACCOUNT?: RateLimiter;
   /** 发送令牌的每分钟上限（见 tokens.ts allowTokenPush）：每个键一分钟只放一次，令牌按上限分几个格子轮着用 */
@@ -74,6 +79,11 @@ export interface Device {
   activityStartToken?: string;
   /** 上面那个令牌是什么时候登记的（毫秒） */
   activityStartTokenAt?: number;
+  /**
+   * 离线补收开着：从什么时候起（毫秒）。有它，个人通道推给这台设备的消息另存一份，最多 72 小时，
+   * App 回到前台时取回离线期间漏掉的（见 missed.ts）。新版 App 按设置开关；旧 App 从不登记，没有这个字段
+   */
+  missed?: number;
 }
 
 /**
@@ -195,6 +205,18 @@ export interface Channel {
    */
   suspended?: { at: number; reason?: string };
   /**
+   * 端到端加密密钥的版本号，没有就是 1（从没换过）。创建者在 App 里「更换加密密钥」一次加一。
+   * App 用主密钥派生通道密钥：版本 1 的 info 是 "channel:<id>"（和换密钥这个功能出现之前一样），
+   * 往后是 "channel:<id>:v<n>"。服务端只存这个数字，它不是秘密 —— 密钥本身从不经过服务端
+   */
+  e2eVersion?: number;
+  /**
+   * 群组换密钥时群主交来的包裹：新密钥用上一把密钥加密。在册成员的设备拿手里的旧密钥解开、换上新的，
+   * 再用自己的主密钥包一份存回账号（wrappedKeys）。服务端没有旧密钥，解不开；
+   * 只在通道视图里发给在册成员，被移出的人拿不到。只留最近 MAX_E2E_STEPS 步
+   */
+  e2eSteps?: E2eStep[];
+  /**
    * 建的时候就说了是群组。还没人加入时成员只有创建者一个，光看人数它不算群 ——
    * App 的群组页上就找不到刚建好的群。普通通道邀请了人照样算群（看人数），这个标记只补「刚建、还没人」那段
    */
@@ -205,6 +227,12 @@ export interface Channel {
    * 通道视图不再给出它；群主关掉开关时顺手删掉
    */
   memberSend?: boolean;
+}
+
+/** 换一次群密钥留下的一步：v 是换成的版本，w 是用版本 v-1 的密钥包好的版本 v 的密钥（base64url）。不记时刻 */
+export interface E2eStep {
+  v: number;
+  w: string;
 }
 
 /** key → 通道 id 的反查指针，推送热路径靠它定位 */
@@ -266,13 +294,16 @@ export interface PushParams {
   /** critical 级别的音量 0–10 */
   volume?: string;
   badge?: string;
-  /** "1" = 重复响铃 30 秒 */
+  /** "1" = 铃声连响约 30 秒（新版 App 在通知扩展里拼成长铃声）。不出声的通知不带它 */
   call?: string;
   /** "1" = 自动复制 */
   autoCopy?: string;
   /** 点击时复制的内容 */
   copy?: string;
+  /** 铃声名：内置铃声的 id（不带 .caf 也行）、default；none / silence / silent / mute 都是静音 */
   sound?: string;
+  /** 链接铃声：一段音频的 https 地址（比如每条消息合成的语音），新版 App 下载后当这条的铃声。payload 里叫 sound_url */
+  soundUrl?: string;
   /** 通知图标 URL（iOS 15+） */
   icon?: string;
   /** 通知分组，映射到 APNs thread-id */
@@ -282,13 +313,17 @@ export interface PushParams {
   iv?: string;
   /** "1" = 存入 App 历史 */
   isArchive?: string;
-  /** 历史保留秒数 */
+  /**
+   * 这条消息的有效期（秒）。payload 里换算成到期时刻 expires（Unix 秒）：新版 App 到点从历史和通知中心删掉；
+   * 带 id、5 分钟以上的，服务端到点再推一条到期撤回（见 push.ts runExpiries）。≤ 0 = 不存进历史。最长 30 天
+   */
   ttl?: string;
   /** 点击跳转的 URL */
   url?: string;
   image?: string;
+  /** Markdown 原文。给了它，payload 带 fmt=md；没另给 body 时正文换成去掉记号的纯文字（见 push.ts promoteMarkdown） */
   markdown?: string;
-  /** "none" = 点击无动作 */
+  /** 点通知时做什么："none" 只打开 App；"alert" 打开这条消息并弹出复制、分享等操作。不给按默认（有 url 打开链接） */
   action?: string;
   /** 幂等 id，apns-collapse-id 由它和通道一起算出来 */
   id?: string;
@@ -317,7 +352,17 @@ export interface PushParams {
   watchId?: string;
   /** "1" = 带 id 的 status=firing 在接收者的锁屏和灵动岛上开一个实时活动；"0" = 不开（盖过通道默认值）。见 live.ts */
   live?: string;
+  /**
+   * 不是推送参数（PARAM_KEYS 里没有，发送方给不了）：服务端自己写的标题、正文的本地化键和参数，
+   * 变成 aps.alert 的 title-loc-key / title-loc-args、loc-key / loc-args。键就是中文原文，%@ 是参数（见 push.ts localize）
+   */
+  loc?: { title?: string[]; body?: string[] };
+  /** 不是推送参数：撤回的原因。"expired" = ttl 到期由服务端撤回（见 push.ts runExpiries），payload 带 reason */
+  reason?: "expired";
 }
+
+/** PushParams 里值是字符串的那些字段（loc、reason 这类服务端自己用的除外） */
+export type TextParam = { [K in keyof PushParams]-?: PushParams[K] extends string | undefined ? (string extends NonNullable<PushParams[K]> ? K : never) : never }[keyof PushParams];
 
 /**
  * 一条待补发的重复提醒，存在 `repeat:{通道 id}:{消息 id}`。cron 到点把 params 原样再推一次。

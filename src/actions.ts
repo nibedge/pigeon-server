@@ -34,7 +34,7 @@ export const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 /**
  * 一个按钮。
- * - open：点了在手机上打开 url（https）
+ * - open：点了在手机上打开 url：网页（https），或者别的 App 的地址（shortcuts://、tel:、App 的深链，见 openUrlProblem）
  * - http：点了由服务端去请求 url（https），带上通道回调密钥的签名；不给 url 的只记进回执、推给 callback
  * - copy：点了把 value 复制到剪贴板
  * - reply：点了弹出输入框，写的话交给服务端：记进回执、推给 callback；给了 url 的再发到 url
@@ -107,6 +107,34 @@ export function urlProblem(raw: string, what: string, ownHost?: string): string 
   return null;
 }
 
+/**
+ * open 按钮不收的 scheme：在手机上点了不是打开一个 App，而是执行、读本地文件、显示一段任意内容；
+ * ftp 和 http 一样是明文的老网址（网页要 https）
+ */
+const BLOCKED_OPEN_SCHEMES = new Set(["javascript:", "vbscript:", "data:", "file:", "blob:", "about:", "ftp:"]);
+
+/**
+ * open 按钮的地址能不能用。open 是手机自己打开，服务端不去请求它：除了网页（https，规矩同 urlProblem），
+ * 别的 App 的地址也收（shortcuts://run-shortcut?name=…、tel:、App 的深链）—— 点通知本身的 url 参数原来就收这些，
+ * 按钮反倒只收 https。新版 App 打开它们的规矩和点通知一样：自己的通道直接打开，加入的群里先问一句。
+ * 仍然不收：太长的、带账号密码的、http 和 ftp（网页要 https）、javascript: data: file: 这类
+ */
+export function openUrlProblem(raw: string, what: string, ownHost?: string): string | null {
+  if (raw.length > MAX_URL) return `${what}太长了（最多 ${MAX_URL} 个字符）`;
+  if (/[\s\u0000-\u001f\u007f]/.test(raw)) return `${what}里有空格或控制字符：${clip(raw)}`;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return `${what}不是完整的地址：${clip(raw)}`;
+  }
+  const scheme = url.protocol.toLowerCase();
+  if (scheme === "https:" || scheme === "http:") return urlProblem(raw, what, ownHost);
+  if (BLOCKED_OPEN_SCHEMES.has(scheme)) return `${what}不能是 ${scheme} 这类地址：${clip(raw)}`;
+  if (url.username || url.password) return `${what}里不能带账号密码：它会随推送落到每个接收者手机上`;
+  return null;
+}
+
 function clip(text: string, max = 60): string {
   const chars = Array.from(text);
   return chars.length > max ? `${chars.slice(0, max).join("")}…` : text;
@@ -176,7 +204,10 @@ function actionFromObject(raw: unknown, index: number, ownHost?: string): Action
   if (type === "open" || type === "http" || type === "reply") {
     if (type === "open" && !url) return `「${label}」是打开链接的按钮，要给 url`;
     if (url) {
-      const problem = urlProblem(url, `「${label}」的地址`, ownHost);
+      // http、reply 由服务端去请求：只收 https 的公网域名。open 是手机自己打开，别的 App 的地址也收
+      const problem = type === "open"
+        ? openUrlProblem(url, `「${label}」的地址`, ownHost)
+        : urlProblem(url, `「${label}」的地址`, ownHost);
       if (problem) return problem;
       action.url = url;
     }

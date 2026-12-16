@@ -3,11 +3,12 @@ import { explainFailures } from "../apns";
 import { BodyTooLarge, declaredTooLarge, MAX_HOOK_BODY_BYTES, readBody } from "../body";
 import { genericMessage } from "../compat/generic";
 import { detectRobotStyle, robotMessage, type RobotStyle } from "../compat/robot";
+import { hasInlineMarkdown } from "../compat/text";
 import { contentRejection } from "../contentfilter";
 import { plaintextRejection, suspensionRejection } from "../policy";
 import {
   allowKeyMiss,
-  allowPush,
+  pushGate,
   deliver,
   hasContent,
   ignoredParams,
@@ -169,8 +170,15 @@ export function robotParams(style: RobotStyle, payload: unknown): { own: PushPar
   const own: PushParams = {};
   if (m.title) own.title = m.title;
   if (m.subtitle) own.subtitle = m.subtitle;
-  if (m.body) own.body = m.body;
+  // 有 Markdown 原文时不另给 body：锁屏上的纯文字由 promoteMarkdown 从原文算（m.body 本来也是它算的）。
+  // 另给的 body 会被当成发送方特意写的通知文字留着（见 push.ts promoteMarkdown）
   if (m.markdown) own.markdown = m.markdown;
+  else if (m.body) {
+    own.body = m.body;
+    // 别家的标记（<地址|文字>、*加粗*、HTML）转过来的正文带着行内 Markdown：一样按 Markdown 推，
+    // 锁屏上是去掉记号的纯文字，原文另放（见 push.ts promoteMarkdown）
+    if (hasInlineMarkdown(m.body)) own.markdown = m.body;
+  }
   if (m.url) own.url = m.url;
   if (m.image) own.image = m.image;
   else if (m.icon) own.icon = m.icon;
@@ -205,7 +213,9 @@ async function robotPush(
   if (suspended) return reply({ status: 403, message: suspended });
   const refused = await senderRefusal(env, resolved);
   if (refused) return reply(refused);
-  if (!(await allowPush(env, channel, recipients))) return reply({ status: 429, message: throttledMessage(channel) });
+  // 超过软上限的照收、静默送达（见 push.ts pushGate）
+  const gate = await pushGate(env, channel, recipients);
+  if (gate === "hard") return reply({ status: 429, message: throttledMessage(channel, Boolean(env.RL_PUSH_HARD)) });
 
   const parsed = parse();
   const fromQuery = queryParams(url);
@@ -222,7 +232,7 @@ async function robotPush(
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return reply({ status: 400, message: blocked });
 
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
+  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
   const warnings = [...parsed.warnings, ...limited.warnings, ...(report.warnings ?? [])];
   // 不生效的参数只看地址上拼的：消息里读出来的 markdown 是我们自己放的
   const ignored = ignoredParams(fromQuery);

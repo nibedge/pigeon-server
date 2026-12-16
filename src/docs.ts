@@ -23,7 +23,7 @@ export interface DocSection {
   md: string;
 }
 
-export const DOCS_UPDATED = "2026-09-27";
+export const DOCS_UPDATED = "2026-12-01";
 
 export const DOC_SECTIONS: DocSection[] = [
   {
@@ -46,6 +46,7 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"发�
 - 一条定时任务：用[心跳](#heartbeat)盯着它有没有按时跑完；网站和定时任务的暂停、维护窗口、可用率见[监控管理](#watches)。
 - 一条要跑很久的命令：用[命令包装器](#cli)，跑完把成败推过来。
 - 一个 AI 助手、编码助手：用 [MCP](#mcp) 让它自己推。
+- 你做的工具想让用户一步接上：用[连接 Pigeon](#connect)，用户在 App 里点同意，工具就拿到推送地址。
 - 要紧的事：[重复提醒](#repeat)到有人处理为止；进行中的事挂在锁屏和灵动岛上，用[实时活动](#live)。
 - 想在通知上直接处理（回滚、复制单号、回一句话），想让脚本知道谁几点处理了：[通知按钮](#actions)、[回执与回调](#receipts)。
 - 一家人、一个值班组一起收：[群组](#groups)。
@@ -62,18 +63,22 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"发�
 |---|---|
 | \`title\` | 标题 |
 | \`subtitle\` | 副标题。也可以叫 \`summary\` \`short\` |
-| \`body\` | 正文，App 里按 Markdown 显示（加粗、链接）。也可以叫 \`text\` \`message\` \`content\` \`msg\` \`desp\` \`description\` |
-| \`markdown\` | 只给了它、没给 \`body\` 时当正文 |
+| \`body\` | 正文，原样显示：\`2*3*4\`、\`__init__.py\` 不会被当成格式。要加粗、列表、代码块就用 \`markdown\`。也可以叫 \`text\` \`message\` \`content\` \`msg\` \`desp\` \`description\` |
+| \`markdown\` | Markdown 原文。锁屏和通知中心里显示去掉记号的纯文字（链接写成「文字（地址）」，地址不丢），新版 App 里按格式显示（标题、列表、引用、代码块、表格）；和 \`body\` 一起给时以它为准：App 里显示它，\`body\` 只当不认 Markdown 的旧版 App 的通知文字。推出去带 \`fmt=md\` |
 | \`level\` | \`passive\` 静默 · \`active\` 普通（默认） · \`timeSensitive\` 时效性，专注模式下也会提醒 · \`critical\`（未获 Apple 授权前按时效性送）。critical 只突破通道创建者、以及自己允许了的群成员的免打扰，其余成员按时效性收到，见[群组](#groups) |
-| \`sound\` | 铃声；不给就用系统默认，\`none\` 静音。接收者给这个通道选过铃声的，以接收者选的为准 |
-| \`url\` | 点通知打开的链接 |
-| \`group\` | 通知中心里的分组；不给就按通道分组 |
+| \`sound\` | 铃声，写[内置铃声](#sounds)的名字；不给就用系统默认，\`none\`（或 \`silence\` \`silent\` \`mute\`）静音。新版 App 也认接收者自己录的、导入的铃声在 App 里的名字（不分大小写），比如 \`sound=我的闹钟\`（[铃声](#sounds)对照表里的名字除外）。接收者给这个通道选过铃声的，以接收者选的为准。写了手机上没有的名字，响应的 \`warnings\` 里会提醒 |
+| \`soundUrl\` | 一段音频的 https 地址（比如每条消息合成的一句语音），新版 App 下载后当这条的铃声，30 秒以内；下载不了就用 \`sound\`。静默的消息不下载；只在接收者自己建的通道里生效，加入的群里成员不下载、响自己给这个群选的铃声。也可以写 \`sound_url\`，见[铃声](#sounds) |
+| \`call\` | \`1\`：铃声连响约 30 秒（新版 App），把人叫醒。静默送达的不响；和 \`repeat\` 一起用时，每次提醒都连响 |
+| \`url\` | 点通知打开的链接：网页（https）；新版 App 也能打开别的 App 的地址，比如 \`shortcuts://run-shortcut?name=…\`、\`tel:\`，加入的群里会先问一次 |
+| \`action\` | 点通知做什么：\`none\` 只打开 App；\`alert\` 打开这条消息并弹出复制、分享（新版 App）。不给就按默认：有 \`url\` 打开链接，否则打开通道 |
+| \`group\` | 通知中心里的分组：同一个通道里同一个分组的叠在一起（不同通道的同名分组不混）；不给就按通道分组 |
 | \`tags\` | 逗号或竖线分隔，最多 5 个。认得的表情短码（\`warning\` \`rotating_light\` \`white_check_mark\`…）显示成表情 |
-| \`image\` | 大图地址（https，10 MB 以内） |
-| \`icon\` | 小图地址（https，2 MB 以内），通知右侧的缩略图 |
+| \`image\` | 大图地址（https，10 MB 以内）。不是 https 的会被忽略、\`warnings\` 里写明；局域网里的 http 地址留着，新版 App 在同一个网络里能加载：只认局域网的 IP 地址（\`192.168.x.x\`、\`10.x.x.x\`）、\`xxx.local\` 和不带点的名字（\`http://nas/…\`），\`.lan\`、\`.home.arpa\` 这类不算、会被忽略（换成 IP 或 \`.local\`）。局域网的 http 只在接收者自己建的通道里加载：群成员的手机不加载，群里要让成员看到请用 https |
+| \`icon\` | 小图地址（https，2 MB 以内），规矩同 \`image\`。新版 App：个人通道（不是群组）带了 https 图标时，图标显示成通知左边的发送方头像，粗体的那一行是通道名，原来的标题、副标题挪到正文第一行（和通道名一样的标题不重复写）；\`image\` 照旧在右边。图标缓存在手机上，同一个地址 3 天内不再下载，换图最好换个地址。接收者给这个通道关了图片自动加载的，不下载图标、也就没有头像；下载不了（10 秒为限）又没有缓存的，这一条照普通样子显示、不带图标。群组、局域网 http 的图标、旧版 App 照旧：通知右侧的缩略图，同时给了 \`image\` 时让位给大图 |
 | \`copy\` | 要一键复制的内容；没给时 App 会自己认验证码 |
-| \`autoCopy\` | \`1\`：展开通知或点开 App 时自动复制 \`copy\` |
+| \`autoCopy\` | \`1\`：展开通知或点开 App 时自动复制 \`copy\`，没给 \`copy\` 就复制正文（新版 App）。也可以写 \`automaticallyCopy\`。群组里不替成员改剪贴板，只留复制按钮 |
 | \`isArchive\` | \`0\`：不存进 App 历史 |
+| \`ttl\` | 有效期（秒，最长 30 天）：到点新版 App 从历史和通知中心删掉这条（收藏的不删）。5 分钟以上的，服务端到点再推一条到期撤回，锁屏上的也跟着消失，旧版 App 显示「此消息已过期」。手机离线时 Apple 替它存着的那一条，过了有效期也不再投递。\`0\`：不存进历史 |
 | \`id\` | 同一件事的标识（64 字节以内）。同 id 的新消息原地替换旧的；撤回、停止重复提醒、实时活动、回执也靠它 |
 | \`status\` | \`firing\` / \`resolved\`：同一个 \`id\` 从进行中变成已恢复，App 算出持续了多久 |
 | \`repeat\` | 每隔几分钟再提醒一次（5–60），直到有人处理，最长一小时。见[重复提醒与认领](#repeat) |
@@ -83,22 +88,61 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"发�
 | \`delete\` | \`1\`：撤回同 \`id\` 的消息，必须带 \`id\` |
 | \`ciphertext\` \`iv\` | 端到端加密的内容，见[端到端加密](#e2e) |
 
-\`badge\` \`call\` \`volume\` \`ttl\` \`action\`，以及和 \`body\` 一起给的 \`markdown\`，认得但这一版不生效，会列在响应的 \`data.ignored\` 里。
+\`badge\`（角标由 App 按未读条数自己管）、\`volume\`（只对真正的紧急提醒有用）认得但这一版不生效，会列在响应的 \`data.ignored\` 里。\`level=critical\` 在拿到 Apple 的紧急提醒权限之前按时效性送达，手机调成静音时不会响，响应的 \`warnings\` 里会说明。
 
 ### 写法
 
-- 路径式：\`/{key}/{正文}\`、\`/{key}/{标题}/{正文}\`、\`/{key}/{标题}/{副标题}/{正文}\`。只适合没有空格和特殊字符的短句。
+- 路径式：\`/{key}/{正文}\`、\`/{key}/{标题}/{正文}\`、\`/{key}/{标题}/{副标题}/{正文}\`。只适合没有空格和特殊字符的短句。正文里有没编码的 \`/\`（比如一个网址）时，多出来的部分按原样拼回正文，\`warnings\` 里提醒一声 —— 不会悄悄丢掉一截。
 - 内容里有空格，或者 \`&\` \`#\` \`+\` \`%\` \`/\` \`?\` 这些字符时，别拼进地址，用 \`--data-urlencode\` 或 JSON。
 - 请求体直接是一句话也行：\`curl -d "磁盘满了"\` 整句当正文。
 - JSON 里有标题、没有正文字段的，其余字段排成「键：值」当正文；有正文、没有标题的，\`subject\` 当标题。什么都认不出的按[通用 JSON](#adapters)取。
 - 请求头认 \`Title\`、\`Priority\`（\`1\`–\`5\` 或 \`min\` \`low\` \`default\` \`high\` \`max\` \`urgent\`）、\`Tags\`、\`Click\`、\`Id\`，标题可以直接写中文。
-- 开关参数（\`isArchive\` \`autoCopy\` \`delete\` \`live\`）写 \`true\` / \`false\` / \`yes\` / \`no\` 等同 \`1\` / \`0\`。
+- 开关参数（\`isArchive\` \`autoCopy\` \`call\` \`delete\` \`live\`）写 \`true\` / \`false\` / \`yes\` / \`no\` 等同 \`1\` / \`0\`。
 - key 也可以放在 \`Authorization: Bearer {key}\` 里，地址写根路径 \`https://{site}/\`，免得 key 进各种日志。凡是能写 key 的地方都可以换成[发送令牌](#tokens)。
 - 批量：\`POST https://{site}/push\`，JSON 里给 \`device_keys\`（一次最多 20 个），其余参数同上；每个 key 的结果（\`id\`、\`warnings\`、\`truncated\`、\`live\`）逐个列在 \`data.results\` 里。
 
 ~~~
 curl https://{site}/{key} -H "Title: 磁盘告警" -H "Priority: 4" -d "剩余 3%"
 curl https://{site}/ -H "Authorization: Bearer {key}" --data-urlencode "body=key 不在地址里"
+curl https://{site}/{key} -H 'content-type: application/json' -d '{"markdown":"## 日报\\n- 完成 **3** 项\\n- \`make test\` 通过"}'
+curl https://{site}/{key} --data-urlencode "title=验证码" -d body=482913 -d ttl=600 -d autoCopy=1
+~~~
+`,
+  },
+  {
+    id: "sounds",
+    title: "铃声",
+    md: `
+\`sound\` 写下面的名字（带不带 \`.caf\` 都行）。接收者在 App 里给这个通道选过铃声的，以他选的为准；他自己录的、导入的铃声只在他手机上有，参数在 App 的铃声列表里长按复制，也可以直接写它在 App 里显示的名字（不分大小写，比如 \`sound=我的闹钟\`；下面对照表里的名字除外）。
+
+| 名字 | 听起来 | 时长 |
+|---|---|---|
+| \`alert_urgent\` | 紧急三连：急促三声高音 | 0.7 秒 |
+| \`alert_siren\` | 警笛：来回扫频，最抓耳 | 1.4 秒 |
+| \`alert_radar\` | 雷达：低频脉冲，稳而不燥，适合值班 | 1.0 秒 |
+| \`chime_soft\` | 清铃：清脆一声，日常提醒 | 0.5 秒 |
+| \`chime_rise\` | 上行叮咚：三音上行，完成、恢复 | 0.6 秒 |
+| \`default\` | 系统默认 | — |
+| \`none\` | 静音（\`silence\` \`silent\` \`mute\` 也算） | — |
+
+从别的推送工具迁过来、脚本里写的是那边的铃声名的，不用改：下面这些名字（带不带 \`.caf\` 都行）一律换成听起来最接近的内置铃声，接收者在 App 里给自己的铃声起了同样的名字也不例外。
+
+| 写的名字 | 响 |
+|---|---|
+| \`alarm\` \`newsflash\` \`telegraph\` \`typewriters\` | \`alert_urgent\` |
+| \`horn\` | \`alert_siren\` |
+| \`electronic\` \`multiwayinvitation\` \`noir\` \`shake\` \`suspense\` | \`alert_radar\` |
+| \`bell\` \`bloom\` \`chime\` \`descent\` \`glass\` \`gotosleep\` \`healthnotification\` \`mailsent\` \`newmail\` \`tiptoes\` \`update\` | \`chime_soft\` |
+| \`anticipate\` \`birdsong\` \`calypso\` \`choo\` \`fanfare\` \`ladder\` \`minuet\` \`paymentsuccess\` \`sherwoodforest\` \`spell\` | \`chime_rise\` |
+
+- 写了这两张表以外、接收者手机上也没有的名字，照样送达，响默认铃声；响应的 \`warnings\` 里会提醒一句。
+- \`call=1\`：铃声连响约 30 秒（新版 App 在手机上把铃声接成一段长的），适合把人叫醒。和 \`repeat\` 一起用，就是每隔几分钟连响一次，直到有人点「知道了」。
+- \`soundUrl\`：给一段音频的 https 地址，新版 App 下载后当这条的铃声 —— 比如服务器给每条告警合成一句语音。caf、m4a、mp3、wav 都行，6 MB、30 秒以内；10 秒内下载不完就用 \`sound\`。只在接收者自己建的通道里生效（这个通道关了「加载图片」也不下载）；加入的群里成员不下载，响的是自己给这个群选的铃声。\`call=1\` 不受影响，群里照样连响。
+- 静默送达的消息（\`passive\`、免打扰时段、接收者静音了这个通道）一律不响，\`call\`、\`soundUrl\` 也不例外。
+- 普通 App 的通知压不过静音键。真正突破静音要 Apple 单独批的「紧急提醒」权限，拿到之前 \`level=critical\` 按时效性送达。
+
+~~~
+curl https://{site}/{key} --data-urlencode "title=机房温度过高" -d sound=alert_siren -d call=1 -d level=timeSensitive
 ~~~
 `,
   },
@@ -116,8 +160,12 @@ curl https://{site}/ -H "Authorization: Bearer {key}" --data-urlencode "body=key
 | 404 | key 不存在：检查推送地址有没有抄错 |
 | 410 | 地址已停用：通道换了推送地址、或者删掉了这个发送令牌（30 天内都这样回）。也可能是这个通道下没有能收的设备 —— 在手机上重新打开 App 即可恢复。\`message\` 写明是哪一种 |
 | 413 | 太长：请求体超过 64 KB（\`/hook\` 和兼容地址 1 MB），或者截短文字之后仍然放不下 |
-| 429 | 发得太频繁：每个通道每分钟最多 60 条，发送令牌还可以有自己的每分钟上限，带 \`Retry-After\` |
+| 429 | 发得太频繁：每个通道一分钟里超过 60 条的照样送到、只是静默（不响、不亮屏，\`warnings\` 里写明），超过 300 条才回 429；发送令牌还可以有自己的每分钟上限。带 \`Retry-After\` |
 | 502 | 服务端或 Apple 的问题，不是你的请求出错，稍后再试 |
+
+推送接口的响应带 \`Server-Timing\` 头：\`deliver\` 是交给 Apple 到 Apple 回话用了多少毫秒，\`total\` 是从收下请求算起。慢在哪一段，\`curl -v\` 一眼看得到。
+
+\`data.warnings\` 里常见的几种：路径里的 \`/\` 拼回了正文；图片地址不是 https；\`sound\` 不是内置铃声；\`level=critical\` 暂时按时效性送达；\`call=1\` 的这条不出声所以不连响；\`ttl\` 超过 30 天；这一分钟推得太多、这条静默送达；Markdown 太长只推了纯文字版。都只是提醒，消息照常送达。
 
 群机器人格式的请求按原来那一家的样子回话，见[兼容别家格式](#compat)；MCP 回 JSON-RPC，见 [MCP](#mcp)。
 `,
@@ -142,7 +190,7 @@ curl https://{site}/hook/st_xxxx/grafana -H 'content-type: application/json' -d 
 - **消息 id**：令牌推的消息，id 前面自动加上这个令牌的前缀（\`~\` + 8 个字符 + \`~\`，响应里的 \`id\` 就是加过的；加上之后超过 64 字节的换成摘要）。同一个令牌之后带原来的 id 或响应里的 id 都行 —— 替换、撤回、\`status=resolved\`、查回执；别的来源用了同一个 id 也互不影响：令牌碰不着群主和别的令牌推的消息，也查不到它们的回执。用推送 key 查令牌推的消息，要用加过前缀的 id。
 - **按钮**：令牌推的消息可以带打开链接、复制和不带地址的[按钮](#actions)；要服务端代发请求的按钮（\`http\`、带地址的 \`reply\`）回 400 —— 代发的请求带着通道回调密钥的签名，去哪、带什么只能由通道的创建者定：用推送 key 推，或者请他设成通道默认按钮。
 - **令牌明文只在新建时给一次**：服务端只存它的 SHA-256，丢了就删掉重建。
-- **网页**：每个令牌还有一个 \`https://{site}/s/{令牌}\`，打开先写明「发给：{通道名}」，只能填标题、内容和级别，适合发给不写代码的人。令牌停用、删掉之后这一页直接说「已停用」「已失效」；通道只收加密消息时，这一页打开就说发不了（网页发出的是明文）。
+- **网页**：每个令牌还有一个 \`https://{site}/s/{令牌}\`，打开先写明「发给：{通道名}」，只能填标题、内容和级别，适合发给不写代码的人。令牌停用、删掉之后这一页直接说「已停用」「已失效」。链接末尾带上 \`#k={通道加密密钥}\` 时内容在浏览器里加密好再发，只收加密消息的通道也能用；没带密钥的，这样的通道打开就说明要带密钥、不给能发明文的表单（见[网页发送](#web)）。
 
 **换了推送地址之后**（App 里「更换推送地址」，即 \`POST /account/{id}/channels/{cid}/key\`），旧地址立即失效，30 天内再用它推的收到 410「地址已停用：请到 App 里复制新地址」，而不是「key 不存在」；通道的创建者一天最多收到一条静默提醒「旧地址还有人在用」，写明请求从哪个入口、用什么程序发来（比如「路径式推送，curl/8.4.0」），方便找出还没换地址的脚本。删掉的发送令牌同样处理。
 
@@ -203,6 +251,39 @@ curl https://{site}/hook/{key}/json -H 'content-type: application/json' -d '{"ev
     id: "compat",
     title: "兼容别家格式：换个域名就能迁过来",
     md: `
+### 工具自带的推送选项：key 紧跟在域名后面
+
+不少面板、监控、签到工具自带一种「iOS 推送」选项，只让你填「服务器地址」和「key」，或者填一个完整的推送地址。服务器填 \`https://{site}\`，key 填 Pigeon 的（或者一个[发送令牌](#tokens)）；只有一个地址框的，填完整推送地址 \`https://{site}/{key}\`。请求怎么拼都不用改，下面这几种 Pigeon 都认：
+
+| 请求长这样 | 说明 |
+|---|---|
+| \`GET /{key}/{正文}\`、\`/{key}/{标题}/{正文}\`、\`/{key}/{标题}/{副标题}/{正文}\` | 路径式。正文里有没编码的 \`/\` 时，多出来的部分拼回正文 |
+| \`GET /{key}?title=…&body=…\`、\`POST /{key}\`（表单或 JSON） | 参数同[参数表](#params) |
+| \`POST /push\`，JSON 里给 \`device_key\` 或 \`device_keys\` | 批量，一次最多 20 个 key |
+| 请求体里是 \`ciphertext\` + \`iv\` | Pigeon 自己的加密格式（AES-256-GCM），见[端到端加密](#e2e) |
+
+和你原来的工具可能不一样的几处：
+
+| 参数 | Pigeon 怎么处理 |
+|---|---|
+| \`call=1\` | 新版 App 把铃声连响约 30 秒 |
+| \`level=critical\` | 拿到 Apple 的紧急提醒权限之前按时效性送达，\`warnings\` 里写明 |
+| \`sound\` | 认[内置铃声](#sounds)的名字；别的工具常用的铃声名（\`alarm\` \`bell\` \`glass\` \`minuet\`……）换成听起来最接近的内置铃声，对照表见[铃声](#sounds)；其余手机上没有的名字响默认铃声，\`warnings\` 里写明。\`silence\` \`silent\` \`mute\` 都是静音 |
+| \`soundUrl\` | 新版 App 下载后当这条的铃声 |
+| \`ttl\` | 有效期：到点从历史里删掉；5 分钟以上的，锁屏上的也撤掉 |
+| \`action\` | \`none\` 只打开 App，\`alert\` 打开消息并弹出复制、分享（新版 App） |
+| \`autoCopy\`、\`automaticallyCopy\` | 自动复制；没给 \`copy\` 时复制正文 |
+| \`markdown\` | 锁屏上是纯文字，App 里按格式显示 |
+| \`badge\` \`volume\` | 不生效，列在 \`data.ignored\` 里 |
+| \`ciphertext\` | 只认 AES-256-GCM（Pigeon 的加密工具、命令包装器、网页发送都是这一种），别的加密方式解不开 |
+
+明文 http 的请求一律回 400，不跳转：推送地址和内容在路上会被人看到，这是有意的。
+
+~~~
+curl https://{site}/{key}/备份完成/NAS/用了3分钟
+curl https://{site}/push -H 'content-type: application/json' -d '{"device_key":"{key}","title":"备份完成","body":"用了 3 分钟","sound":"chime_rise"}'
+~~~
+
 ### 群机器人地址
 
 只会往群机器人发消息的工具（面板、监控、CI、签到脚本），把机器人地址的域名换成 \`{site}\`、把 key 换成 Pigeon 的（或者一个[发送令牌](#tokens)）就行，请求体不用改。Pigeon App 的「通道设置 → 从别的工具迁过来」里列着这个通道的每一条，点一下就复制；把原来的地址粘贴进去，它会认出该换哪条。
@@ -348,7 +429,7 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"验�
 
 | 简写 | 按钮 |
 |---|---|
-| \`查看=https://…\` | 打开链接 |
+| \`查看=https://…\` | 打开链接。也可以是别的 App 的地址：\`shortcuts://run-shortcut?name=…\`、\`tel:10086\` |
 | \`回滚=POST https://…\` | 由服务端代发请求（\`GET\` \`PUT\` \`PATCH\` \`DELETE\` 同理） |
 | \`单号=copy:SF1234\` | 复制 |
 | \`回复=reply\` 或 \`回复=reply https://…\` | 弹出输入框回一句话，给了地址就把回复也发过去 |
@@ -358,11 +439,12 @@ JSON 写法每个按钮的字段：\`type\`（\`open\` \`http\` \`copy\` \`reply
 
 - \`open\`、\`copy\` 在手机上就地完成。\`http\`、\`reply\` 交给服务端代发：payload 里带着按钮定义和服务端签的 \`act_sig\`，点按时 App 原样交回 \`POST /account/{id}/channels/{cid}/actions\`（\`{message_id, index, actions, act_sig, reply_text}\`，回 \`{status, ok, error}\`），服务端确认这组按钮真是这个通道推出去、一个字没改过，再替你去请求。
 - 群组只接收消息，不支持 \`reply\`（回一句）按钮：推到群组时这类按钮会被去掉，\`warnings\` 里说明原因。
-- 地址只收 https 的公网域名（不收 IP、内网域名、带账号密码的地址、Pigeon 自己）。代发最多等 5 秒，重定向只跟同主机、同端口的 https，最多 3 跳。
+- 代发（\`http\`、\`reply\`）的地址只收 https 的公网域名（不收 IP、内网域名、带账号密码的地址、Pigeon 自己）。代发最多等 5 秒，重定向只跟同主机、同端口的 https，最多 3 跳。
+- \`open\` 是手机自己打开：网页的规矩同上，另外也收别的 App 的地址（\`shortcuts://\`、\`tel:\`、App 的深链）；\`javascript:\`、\`data:\`、\`file:\`、\`ftp:\` 和带账号密码的不收。新版 App 在你自己的通道里直接打开，加入的群里先问一句；旧版 App 只打开 https。
 - 按钮的定义算进 4KB 的额度（最多约 1.5KB）；只收加密的通道不收按钮（名字和地址没法加密）：推送带了、设成通道默认值都回 400，打开「只收加密」之前设下的默认按钮也不再随推送下发。写错了当场回 400。
 - 代发的请求带上通道回调密钥的签名头（\`X-Pigeon-Timestamp\`、\`X-Pigeon-Signature\`、\`X-Pigeon-Event: action\` 或 \`reply\`，签名绑着方法、地址和事件，核对方法见[回执与回调](#receipts)）。按钮没给 \`body\` 时，\`POST\` / \`PUT\` / \`PATCH\` 发一份说明谁点了什么的 JSON：\`{"event","channel_id","id","by","at","action","index"}\`。
 - 点完按钮，那条通知原地换成结果（「回滚 · 200」，没成就写原因，再点就是重试）。群里有人点了，会像认领那样原地广播一条「李四 点了「回滚」· 200」。
-- 普通和群组的通知默认还带「30 分钟后再提醒」「本通道静音 1 小时」两个按钮，只在还有空位时补上；接收的人可以在 App 的「设置 → 通知与铃声」里关掉。
+- 普通和群组的通知默认还带「30 分钟后再提醒」「本通道免打扰 1 小时」（带了 \`group\` 的还有「本分组免打扰 1 小时」），只在还有空位时补上；接收的人可以在 App 的「设置 → 通知与铃声」里关掉。没有自定义按钮的通知另有「复制全文」，不受这个开关影响。
 `,
   },
   {
@@ -471,26 +553,136 @@ curl https://{site}/{key} -d id=db-01 -d status=resolved --data-urlencode "body=
     id: "e2e",
     title: "端到端加密",
     md: `
-标题、正文、链接、标签在发送端就加密好，Pigeon 服务器和 Apple 只经手密文，由你设备上的 App 解密。
+标题、正文、链接、图片、复制内容这些在发送端就加密好，Pigeon 服务器和 Apple 只经手密文，由你设备上的 App 解密。
 
 ~~~
 curl -sO https://{site}/tools/pigeon-send.mjs
-node pigeon-send.mjs https://{site}/{key} --key {通道加密密钥} --title "磁盘满了" --body "剩余 3%"
+PIGEON_KEY={通道加密密钥} node pigeon-send.mjs https://{site}/{key} --title "磁盘满了" --body "剩余 3%" --copy "df -h"
 ~~~
 
-- 工具就是源码仓库里的 \`tools/pigeon-send.mjs\`，逐字节一致，只用 Node 自带的模块。通道加密密钥在 App 的「通道设置 → 端到端加密」里，也可以放在环境变量 \`PIGEON_KEY\` 里。地址里的 key 可以换成[发送令牌](#tokens)。
-- 格式：AES-256-GCM，12 字节随机 nonce；\`ciphertext\` = base64(密文 ‖ 16 字节标签)，\`iv\` = base64(nonce)；明文是 JSON 对象 \`{title, subtitle, body, url, tags}\`。
-- \`level\` \`id\` \`status\` \`group\` \`sound\` \`repeat\` \`isArchive\` \`delete\` \`live\` 不加密：服务端投递时要用。通知按钮和回调地址没法加密（服务端要照着它们去请求）。
-- 通道可以设成「只接受加密消息」：没带密文、或者在密文之外还带着明文内容的推送，一律回 400；也不收按钮。第三方 webhook、群机器人格式、MCP、网页发送发来的都是明文，这样的通道收不了。
+- 工具就是源码仓库里的 \`tools/pigeon-send.mjs\`，逐字节一致，只用 Node 自带的模块。通道加密密钥在 App 的「通道设置 → 端到端加密」里，放在环境变量 \`PIGEON_KEY\` 里（不进 shell 历史），也可以用 \`--key\`。地址里的 key 可以换成[发送令牌](#tokens)。
+- 没有 Node 的机器（路由器、NAS、定时任务）：用[命令包装器](#cli) \`pigeon.sh\`，设了 \`PIGEON_E2E_KEY\` 就自动加密（用 node，没有就用 python3）。不写代码的人：[网页发送](#web)的链接带上密钥，在浏览器里加密。
+- 格式：AES-256-GCM，12 字节随机 nonce；\`ciphertext\` = base64(密文 ‖ 16 字节标签)，\`iv\` = base64(nonce)。明文是一个 JSON 对象，能放这些键：\`title\` \`subtitle\` \`body\` \`markdown\` \`url\` \`tags\` \`copy\` \`autoCopy\` \`image\` \`icon\` \`sound_url\` \`group\` \`sound\`。旧版 App 只认前三个和 \`url\` \`tags\`，其余的要新版 App；只给 \`markdown\` 时最好也放一份 \`body\`，旧版 App 才有字可看。
+- \`level\` \`id\` \`status\` \`group\` \`sound\` \`call\` \`repeat\` \`isArchive\` \`ttl\` \`action\` \`delete\` \`live\` 放在密文外面：服务端投递时要用（\`group\` \`sound\` 也可以放进密文，新版 App 照办，但服务端就不知道该不该出声、怎么分组了）。通知按钮和回调地址没法加密（服务端要照着它们去请求）。
+- 通道可以设成「只接受加密消息」：没带密文、或者在密文之外还带着明文的标题、正文、链接、复制内容、链接铃声的推送，一律回 400；也不收按钮。明文的图片、图标地址照收，\`warnings\` 里提醒一句。第三方 webhook、群机器人格式、MCP 发来的都是明文，这样的通道收不了。
+- 密钥泄露了（比如示例命令贴进了公开的日志）：在 App 的「通道设置 → 端到端加密」里点「更换加密密钥」，再把发送端换成新密钥。7 天之内旧密钥发来的消息照样能看，历史里会标出「旧密钥」，提醒你还有发送端没换；7 天后就解不开了。群组换密钥时，在册成员的设备会自动换上新密钥，现有的邀请链接一并作废。
+
+### 自己写发送端
+
+照上面的格式，用哪种语言都行。下面每段都从环境变量 \`PIGEON_KEY\` 读通道加密密钥（命令行里不出现密钥），推送地址换成你自己的。
+
+Python（\`pip install cryptography requests\`）：
+
+~~~
+import base64, json, os, requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+k = os.environ["PIGEON_KEY"].replace("-", "+").replace("_", "/")
+key = base64.b64decode(k + "=" * (-len(k) % 4))
+nonce = os.urandom(12)
+plain = json.dumps({"title": "磁盘满了", "body": "剩余 3%"}, ensure_ascii=False).encode()
+sealed = AESGCM(key).encrypt(nonce, plain, None)
+requests.post("https://{site}/{key}", json={
+    "ciphertext": base64.b64encode(sealed).decode(),
+    "iv": base64.b64encode(nonce).decode(),
+    "level": "timeSensitive",
+})
+~~~
+
+Go（只用标准库）：
+
+~~~
+package main
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+)
+
+func main() {
+	k := strings.TrimRight(strings.NewReplacer("-", "+", "_", "/").Replace(os.Getenv("PIGEON_KEY")), "=")
+	key, _ := base64.RawStdEncoding.DecodeString(k)
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, 12)
+	rand.Read(nonce)
+	plain, _ := json.Marshal(map[string]string{"title": "磁盘满了", "body": "剩余 3%"})
+	body, _ := json.Marshal(map[string]string{
+		"ciphertext": base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce, plain, nil)),
+		"iv":         base64.StdEncoding.EncodeToString(nonce),
+	})
+	http.Post("https://{site}/{key}", "application/json", bytes.NewReader(body))
+}
+~~~
+
+PHP（自带的 openssl 扩展）：
+
+~~~
+$k = strtr(getenv('PIGEON_KEY'), '-_', '+/');
+$key = base64_decode($k . str_repeat('=', (4 - strlen($k) % 4) % 4));
+$nonce = random_bytes(12);
+$plain = json_encode(['title' => '磁盘满了', 'body' => '剩余 3%'], JSON_UNESCAPED_UNICODE);
+$sealed = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+$ch = curl_init('https://{site}/{key}');
+curl_setopt($ch, CURLOPT_HTTPHEADER, ['content-type: application/json']);
+curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(['ciphertext' => base64_encode($sealed . $tag), 'iv' => base64_encode($nonce)]));
+curl_exec($ch);
+~~~
+
+自检用的一组固定数据：密钥 \`AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\`、nonce \`oKGio6Slpqeoqaqr\`（字节 a0 到 ab）、明文 \`{"title":"磁盘满了","body":"剩余 3%","tags":"warning"}\`，加密出来的 \`ciphertext\` 应该正好是 \`nToIRDGnZ51YR2Bwhp1bRpYX+PQoMWBAvmxJ4gaJTyM3/+4bErtzDnq+KOp9G+SKZSFkPwOidBcvOSkjWGWxUVsob+zLHnLJsROK3A==\`。你的代码算出来一样，App 就解得开。
 `,
   },
   {
     id: "web",
     title: "网页发送",
     md: `
-不写代码的人也能发：把 \`https://{site}/send#{key}\` 发给他，在浏览器里填好就能推。key 在 \`#\` 之后，浏览器不会把它发给服务器；网页发出的内容不做端到端加密。
+不写代码的人也能发：把 \`https://{site}/send#{key}\` 发给他，在浏览器里填好就能推。key 在 \`#\` 之后，浏览器不会把它发给服务器。
 
 更好的办法是给他一个[发送令牌](#tokens)的网页链接 \`https://{site}/s/{令牌}\`：页面先写明「发给：{通道名}」，只能填标题、内容和级别；令牌可以单独停用、限定最高级别，用不着把通道的地址交出去。
+
+- **加密发送**：链接末尾加上通道加密密钥 —— \`https://{site}/send#{key}&k={通道加密密钥}\`、\`https://{site}/s/{令牌}#k={通道加密密钥}\`。标题和内容在浏览器里用 AES-256-GCM 加密好再发（和加密工具同一种格式），密钥同样在 \`#\` 之后、服务器看不到。只收加密消息的通道也就能用网页发了；它的令牌网页在链接里没带密钥时，只说明怎么办、不给能发明文的表单。
+- 不带密钥时，网页发出的内容是明文：经过服务器转交给 Apple。通道设了重复提醒的，暂存到提醒结束（最长约 70 分钟）；发往个人通道、接收的设备开着[离线补收](#missed)的，替那台设备暂存到它报告收到（最长 72 小时）。
+- 页面按浏览器的语言显示中文或英文。
+`,
+  },
+  {
+    id: "connect",
+    title: "连接 Pigeon：让工具自己来要地址",
+    md: `
+别的工具（NAS 面板、家庭自动化、你自己写的 App）想给用户推通知，不必让用户去复制地址再粘回来：给一条链接，用户在 Pigeon 里点「同意」，工具就拿到一个推送地址。
+
+~~~
+pigeon://connect?name=家里的NAS&state=随机串&callback=https://nas.example.com/pigeon/done
+https://{site}/connect?name=家里的NAS&state=随机串&callback=https://nas.example.com/pigeon/done
+~~~
+
+| 参数 | 说明 |
+|---|---|
+| \`name\` | 工具的名字，20 字以内：确认页上的称呼，也是新通道和发送令牌的名字。不给就用 \`callback\` 的域名 |
+| \`state\` | 随机串，512 字以内，原样带回：用它认出回来的是自己发起的那一次 |
+| \`callback\` | 用户同意或拒绝之后打开的地址：\`https://\`，或者你自己 App 的 scheme（比如 \`homelab://pigeon\`）。\`http:\`、\`tel:\`、\`sms:\`、\`mailto:\`、\`javascript:\` 这类不收 |
+| \`icon\` | 工具图标（https）。目前不加载：用户还没确认，手机不替这条链接发任何请求 |
+
+- 用户可以新建一个以工具命名的通道，或者挑一个自己的通道。群组不能当目标（群组只接收推送），只收加密消息的通道、停用的通道也不行。
+- 同意后 App 打开 \`callback?push_url=…&server=…&key=…&state=…\`：\`push_url\` 是一个以工具命名的[发送令牌](#tokens)的推送地址，拿去 POST 就能推；\`key\` 是令牌本身、\`server\` 是服务器根地址，给只让填「服务器 + key」的工具用。\`callback\` 里原有的参数照留。
+- 拒绝时打开 \`callback?error=denied&state=…\`。
+- 交出去的只是发送令牌：只能往那一个通道发通知，通知上写着「来自：{工具名}」，用户在通道设置的「发送令牌」里随时能停用、删除。账号、通道自己的 key、加密密钥都不会交出去。
+- https 的写法：装了 Pigeon 的 iPhone 点了直接进 App；没装、或者在电脑上打开的，看到一个说明页，上面有「用 Pigeon 打开」和下载入口。这一页不设 Cookie、不缓存，链接里的参数只原样转给 App。
+
+### 快捷指令
+
+「快捷指令」里有这几个 Pigeon 的动作，自动化里拿推送地址、发通知都不用打开 App：
+
+- **用 Pigeon 发通知**：展开后还能填点开的链接、铃声、持续响铃、图片地址、分组、复制的内容、消息 id、每隔几分钟再提醒。结果是这条消息的 id，后面的动作拿它更新或撤回同一条。
+- **获取 Pigeon 推送地址**：某个通道的推送地址、只有 key，或者网页发送链接。没网也能用（从本机取）。
+- **新建 Pigeon 通道**：结果是新通道的推送地址。
 `,
   },
   {
@@ -544,8 +736,10 @@ pigeon run --id nightly -- ./backup.sh
 
 - \`pigeon run\` 照常把输出显示在终端上，跑完推「✅ 成功」或「❌ 失败」，正文是退出码、用时、机器名和最后 5 行输出；失败的按时效性提醒。它自己的退出码就是那条命令的退出码，放进脚本和 cron 里不改变原来的行为。
 - 带 \`--id\` 时，失败推 \`status=firing\`、成功推 \`status=resolved\`：上次失败时排下的[重复提醒](#repeat)随着这次成功停下。\`--quiet\` 让成功的静默送达，只有失败才响。
-- 其他选项：\`--level\`、\`--url\`、\`--group\`、\`--repeat\`、\`--status\`、\`--title\`。
+- 其他选项：\`--level\`、\`--url\`、\`--group\`、\`--sound\`、\`--repeat\`、\`--status\`、\`--title\`、\`--encrypt\`。
 - 推送 key 读环境变量 \`PIGEON_KEY\`，没有再读 \`~/.config/pigeon/key\`；写 key、[发送令牌](#tokens)或整个推送地址都行。key 经标准输入交给 curl，不出现在命令行参数里。
+- **端到端加密**：把通道加密密钥放进环境变量 \`PIGEON_E2E_KEY\` 或 \`~/.config/pigeon/e2e-key\`，标题、正文、链接就在这台机器上加密好再发。加密用 node，没有 node 用 python3（要装 \`cryptography\`）；两样都没有就报错、不发，不会悄悄发明文。\`--encrypt\` 表示必须加密：没设密钥也报错。太长的正文先截短，保证密文放得进一条推送。
+- \`--sound\` 指定铃声（见[铃声](#sounds)）。
 - 脚本就是源码仓库里的 \`tools/pigeon.sh\`，逐字节一致，下载前可以先在浏览器里[打开看看](/tools/pigeon.sh)。
 `,
   },
@@ -580,6 +774,27 @@ App 的「设置 → 通知体检」查的是「设置全开却收不到」的�
 `,
   },
   {
+    id: "missed",
+    title: "离线补收",
+    md: `
+手机关机、没信号、开着飞行模式的时候，Apple 只替每台设备留最后一条通知，之前的都丢了。开着「离线补收」的设备（App 的「设置 → 隐私与安全」，默认开），服务端把**个人通道**推给它的每条消息另存一份，App 回到前台时取回离线期间漏掉的，写进历史、标上「离线补收」。发送方什么都不用改。
+
+- 只存个人通道：加入的群组、自己建的群都不存。发送方关了归档的（\`isArchive=0\`、\`ttl\` ≤ 0）、通知体检、重复提醒的补发不存。
+- 存的就是推给那台设备的那份通知内容，端到端加密的只有密文。每台设备最多 200 条，满了先删最早的；72 小时后自动删除，带 \`ttl\` 的到期就删。
+- 同一个 \`id\` 的新一版顶掉旧的；撤回（\`delete=1\`）把存着的换成不带内容的撤回记号，离线期间撤回的消息，手机取的时候也从历史里删掉。
+- 收到了就删：通知扩展攒够一批、App 回到前台时，把收到的 id 报给服务端。旧版 App 不开这个功能，服务端不替它存。
+
+这几个接口由 App 自己调，发送方用不着，列在这里是为了能核对服务端存了什么（都要 \`Authorization: Bearer {账号凭据}\`；\`{推送令牌}\` 可以是完整的，也可以是不少于 12 位的前缀）：
+
+| 请求 | 说明 |
+|---|---|
+| \`PUT /account/{id}/devices/{推送令牌}/missed\` | 打开。回 \`{"missed": true, "keep_hours": 72, "max_messages": 200}\`；账号视图的设备项里随之多一个 \`"missed": true\` |
+| \`DELETE /account/{id}/devices/{推送令牌}/missed\` | 关掉：不再存，存着的当场删掉（\`deleted\` 是删了几条） |
+| \`GET /account/{id}/devices/{推送令牌}/missed?since={毫秒}\` | 取发出时刻晚于 \`since\` 的，最早的在前，一次最多 200 条：\`{"missed", "messages": [{"at", "payload"}], "more", "now"}\`。\`payload\` 和推给这台设备的一模一样；撤回记号的 \`payload\` 带 \`delete: "1"\` |
+| \`POST /account/{id}/devices/{推送令牌}/received\` | \`{"messages": [{"channel_id", "id", "sent_at"}]}\`，一次最多 500 条：删掉这些（只删发出时刻不晚于 \`sent_at\` 的那一版），回 \`{"removed"}\` |
+`,
+  },
+  {
     id: "backup",
     title: "备份与恢复（运营者）",
     md: `
@@ -592,7 +807,7 @@ npm run backup -- --restore <备份文件>
 npm run backup -- --restore <备份文件> --apply
 ~~~
 
-- 导出：默认存到 \`~/pigeon-backups/\`，gzip 压缩的 JSON，文件权限 600，带整份的 SHA-256；和线上数据一样敏感，脚本不许把它写进仓库目录。\`--prefix\` 可以只导出某些前缀。
+- 导出：默认存到 \`~/pigeon-backups/\`，gzip 压缩的 JSON，文件权限 600，带整份的 SHA-256；和线上数据一样敏感，脚本不许把它写进仓库目录。\`--prefix\` 可以只导出某些前缀。[离线补收](#missed)暂存的消息（\`miss:\`）不导出，除非用 \`--prefix miss:\` 明说。
 - 检查（\`--verify\`）：格式版本、条数、校验和、每一条的形状，改过一个字节都会报出来。
 - 恢复（\`--restore\`）默认只演练：说清会新建几个、覆盖几个、跳过几个已经过期的；加 \`--apply\` 才写，只写不删。
 - 都能加 \`--local\`（本地 \`wrangler dev\` 的 KV）或 \`--persist-to <目录>\`（别的本地库），全程不碰线上地演练一遍灾难恢复。
@@ -622,7 +837,7 @@ Apple 限制一条推送最多 4KB，标题加正文大约放得下 1100 个汉�
 
 ### 服务端存了什么
 
-推送内容不落盘，例外只有三个：要求重复提醒的消息在提醒期间暂存，举报时举报人自己附上的那条，有人点了通知按钮时回执里记下的按钮名和回复（7 天）。完整清单见[隐私政策](/privacy)；服务端[开源](https://github.com/nibedge/pigeon-server)，\`/info\` 给出线上正在跑的 commit，可以对照。
+推送内容不落盘，例外只有四个：要求重复提醒的消息在提醒期间暂存（最长约 70 分钟），开着[离线补收](#missed)的设备，个人通道推给它的消息替它暂存到报告收到（最长 72 小时），举报时举报人自己附上的那条，有人点了通知按钮时回执里记下的按钮名和回复（7 天）。完整清单见[隐私政策](/privacy)；服务端[开源](https://github.com/nibedge/pigeon-server)，\`/info\` 给出线上正在跑的 commit，可以对照。
 
 ### 能自己部署服务端吗
 

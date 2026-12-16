@@ -601,7 +601,8 @@ console.log("\n★ cron 只读到期的：没到期的一条也不读");
   check("到期的心跳告了警，没到期的网址一个没抓", round.alerted === 1 && round.checked === 0 && fetched.length === 0);
   const touched = kv.reads.filter((k) => calm.some((id) => k.endsWith(id)));
   check("★ 17 个没到期的监控：配置和状态一次都没读", touched.length === 0, touched.join(" | "));
-  check("读的只有到期那个和它要推的通道、账号", kv.reads.every((k) => k.endsWith(late.id) || /^(chan|susp|acct|dead|stat|repeat|config):/.test(k)), kv.reads.join(" | "));
+  // expire:：同一个 id 的告警没带 ttl，之前排下的到期撤回要作废（见 push.ts cancelExpiry），先读一下有没有
+  check("读的只有到期那个和它要推的通道、账号", kv.reads.every((k) => k.endsWith(late.id) || /^(chan|susp|acct|dead|stat|repeat|expire|config):/.test(k)), kv.reads.join(" | "));
 }
 
 console.log("\n★ 规模：1500 个监控，每轮守住 KV 额度，几轮之内全都看到、谁也不被饿着");
@@ -1000,7 +1001,7 @@ console.log("\n★ 通道默认值、监控的提醒强度，真推一遍");
   await runScheduled(env, t0 + 11 * MIN);
   const alertOf = (name) => sent.find((s) => titleOf(s).includes(`「${name}」没有按时上报`))?.payload;
   const p = alertOf("默认强度");
-  check("★ 通道默认的重复提醒、铃声用在失联告警上", p?.repeat === "10" && p?.aps.sound === "alarm.caf" && p?.aps["interruption-level"] === "time-sensitive", JSON.stringify(p));
+  check("★ 通道默认的重复提醒、铃声用在失联告警上（alarm 这种别家的铃声名换成最接近的内置铃声）", p?.repeat === "10" && p?.aps.sound === "alert_urgent.caf" && p?.aps["interruption-level"] === "time-sensitive", JSON.stringify(p));
   check("通道默认的标题不会盖掉告警的标题", titleOf({ payload: p }).includes("默认强度"));
   check("★ 普通强度：告警是 active", alertOf("普通强度")?.aps["interruption-level"] === "active");
   const l = alertOf("直到有人处理");

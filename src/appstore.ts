@@ -30,11 +30,12 @@ export function storeURL(): string | null {
  * 装了信鸽的手机点开 https://nfo.im/i/... 会直接进 App（连"是否打开"都不弹）；
  * 没装的走落地页。iOS 会拉取 https://nfo.im/.well-known/apple-app-site-association，
  * 必须是 application/json、不能重定向、不能要鉴权。
+ * /connect：第三方工具的「连接 Pigeon」（App 只认正好这个路径，见 connect.ts）
  */
 export function appSiteAssociation(): string {
   return JSON.stringify({
     applinks: {
-      details: [{ appIDs: [APPLE_APP_ID], components: [{ "/": "/i/*" }] }],
+      details: [{ appIDs: [APPLE_APP_ID], components: [{ "/": "/i/*" }, { "/": "/connect" }] }],
     },
   });
 }

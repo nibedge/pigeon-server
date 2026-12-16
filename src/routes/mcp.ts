@@ -1,10 +1,11 @@
 import { explainFailures } from "../apns";
 import { BodyTooLarge, readBodyText } from "../body";
+import { hasInlineMarkdown } from "../compat/text";
 import { contentRejection } from "../contentfilter";
 import { plaintextRejection, suspensionRejection } from "../policy";
 import {
   allowKeyMiss,
-  allowPush,
+  pushGate,
   deliver,
   hasContent,
   KEY_MISS_MESSAGE,
@@ -376,6 +377,11 @@ export function notifyParams(args: Record<string, unknown>): { params: PushParam
   const picked = Object.fromEntries(NOTIFY_FIELDS.filter((f) => args[f] !== undefined && args[f] !== "").map((f) => [f, args[f]]));
   // repeat 0 = 不重复：参数里不带
   if (picked.repeat !== undefined && Number(picked.repeat) === 0) delete picked.repeat;
+  // 正文说好了支持加粗、链接：带着这类记号的按 Markdown 推，锁屏上是去掉记号的纯文字，App 里按格式显示
+  if (typeof picked.body === "string" && hasInlineMarkdown(picked.body)) {
+    picked.markdown = picked.body;
+    delete picked.body;
+  }
   return { params: paramsFromJson(picked) };
 }
 
@@ -393,7 +399,9 @@ async function push(request: Request, env: Env, resolved: Resolved, own: PushPar
   const { channel, recipients } = resolved;
   const refused = await senderRefusal(env, resolved);
   if (refused) return toolError(refused.message);
-  if (!(await allowPush(env, channel, recipients))) return toolError(throttledMessage(channel));
+  // 超过软上限的照收、静默送达（见 push.ts pushGate）
+  const gate = await pushGate(env, channel, recipients);
+  if (gate === "hard") return toolError(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
   // 用发送令牌推的：按令牌的级别上限收一收
   const limited = limitToToken(withDefaults(channel, own), resolved.token);
   const params = limited.params;
@@ -403,7 +411,7 @@ async function push(request: Request, env: Env, resolved: Resolved, own: PushPar
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return toolError(blocked);
 
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
+  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
   const warnings = [...limited.warnings, ...(report.warnings ?? [])];
   if (report.rejection) return toolError(report.rejection.message);
   const structured: Record<string, unknown> = {

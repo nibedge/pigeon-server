@@ -26,7 +26,7 @@ import {
   type SweepRecord,
   type WatchCatalog,
 } from "./db";
-import { allowPush, cancelRepeat, deliver, deliveryCost, failedTransiently, repeatMinutes, runReminders, type DeliveryReport, type ReminderReport } from "./push";
+import { cancelRepeat, deliver, pushGate, deliveryCost, failedTransiently, repeatMinutes, runReminders, type DeliveryReport, type ReminderReport } from "./push";
 import type { Account, Channel, Env, PushParams, Watch, WatchQuiet } from "./types";
 import { recordHistory } from "./watchhistory";
 import { gate, isPaused, parseMaintenance, quietEnd, quietNote } from "./watchquiet";
@@ -456,11 +456,11 @@ function messageFor(watch: SiteWatch, prev: string | undefined, next: string | u
   if (watch.kind === "up") {
     // 掉线已经连续确认过了（见 siteStep）。刚建就连不上也照样报 —— 连续两次都不行，多半是真的
     if (next === "down") {
-      return { title: `🔴 ${watch.name} 掉线了`, body: `${watch.url}\n${probe.detail}`, level: "timeSensitive", status: "firing", id, tags: "rotating_light", url: watch.url };
+      return { title: `🔴 ${watch.name} 掉线了`, loc: { title: ["🔴 %@ 掉线了", watch.name] }, body: `${watch.url}\n${probe.detail}`, level: "timeSensitive", status: "firing", id, tags: "rotating_light", url: watch.url };
     }
     // 恢复。第一次就在线（prev 为 undefined）不提醒，避免刚建就响
     if (prev !== "down") return null;
-    return { title: `🟢 ${watch.name} 恢复了`, body: `${watch.url}\n${probe.detail}`, level: "active", status: "resolved", id, tags: "white_check_mark", url: watch.url };
+    return { title: `🟢 ${watch.name} 恢复了`, loc: { title: ["🟢 %@ 恢复了", watch.name] }, body: `${watch.url}\n${probe.detail}`, level: "active", status: "resolved", id, tags: "white_check_mark", url: watch.url };
   }
 
   // keyword：只在满足「用户关心的方向」时提醒
@@ -720,6 +720,7 @@ async function heartbeatMessage(
   if (event === "down") {
     return {
       title: `🔴「${watch.name}」没有按时上报`,
+      loc: { title: ["🔴「%@」没有按时上报", watch.name] },
       body: overdueText(watch, now),
       level: "timeSensitive", status: "firing", id, tags: "rotating_light",
     };
@@ -730,12 +731,14 @@ async function heartbeatMessage(
       : detail || "任务报告了失败，没有附带说明。";
     return {
       title: `🔴「${watch.name}」报告失败`,
+      loc: { title: ["🔴「%@」报告失败", watch.name] },
       body: took ? `${what}\n${took}` : what,
       level: "timeSensitive", status: "firing", id, tags: "x",
     };
   }
   return {
     title: `🟢「${watch.name}」恢复上报`,
+    loc: { title: ["🟢「%@」恢复上报", watch.name] },
     body: `又收到正常上报了。${took}`,
     level: "active", status: "resolved", id, tags: "white_check_mark",
   };
@@ -751,6 +754,7 @@ async function settledHeartbeatMessage(watch: Watch, held: WatchQuiet, now: numb
   const what = [...changes].reverse().find((c) => c.status === "down")?.detail ?? "出了状况";
   return {
     title: `🔴「${watch.name}」仍未恢复`,
+    loc: { title: ["🔴「%@」仍未恢复", watch.name] },
     body: `${quietNote(held.why)}${what}，到现在还没恢复。${overdueText(watch, now)}`,
     level: "timeSensitive", status: "firing", id: await heartbeatMessageId(watch.id), tags: "rotating_light",
   };
@@ -887,12 +891,14 @@ export async function recordHeartbeat(
   // 和路径式推送、/push、/hook 共用同一份按通道的额度。心跳地址本身就是凭据，定时任务的重试循环
   // 一直打 /fail，原先每次都给全群推一条。撞上额度就什么都不做：不推、不改状态 ——
   // 告警还没发出去，状态不能先走到 down；任务收到 429，下次报到再试
-  if (!(await allowPush(env, channel, recipients))) return { ok: false, reason: "throttled", channel };
+  // 超过软上限的照推、静默送达（见 push.ts pushGate）；超过硬上限才算撞上额度
+  const allowance = await pushGate(env, channel, recipients);
+  if (allowance === "hard") return { ok: false, reason: "throttled", channel };
 
   const note = report.message && channel.policy?.e2eOnly ? (report.code !== undefined ? E2E_NOTE : E2E_FAIL_BODY) : report.message;
   const own = await heartbeatMessage(watch, step.event ?? "failed", now, note, { code: report.code, runMs });
   const params = decision.action === "quiet-send" ? { ...own, level: "passive" } : own;
-  const delivery = await deliver(env, channel, recipients, alertParams(channel, watch, { ...params, watchId: await watchRef(watch) }));
+  const delivery = await deliver(env, channel, recipients, alertParams(channel, watch, { ...params, watchId: await watchRef(watch) }), allowance === "soft" ? { throttled: true } : {});
   const attempt = retryAttempt(watch, delivery);
   const advanced: Watch = attempt === null ? updated : { ...watch, lastPingAt: now, pendingAlertAttempts: attempt };
   // 已经是 down 又报失败、离上次记下不到 PING_PERSIST_MS：推照推（每次失败都是一件事），状态不必再写 ——
@@ -1108,6 +1114,11 @@ async function noticePaused(sweep: Sweep, channel: Channel, watch: SiteWatch): P
   await deliver(sweep.env, { ...channel, memberIds: [] }, owner, {
     title: `⏸ ${watch.name} 暂停检查`,
     body: `连续 ${PAUSE_AFTER_TIMEOUTS} 次等了 ${FETCH_TIMEOUT_MS / 1000} 秒都没有回应，先停下常规检查，之后每天试一次；有回应了自动恢复。\n${watch.url}`,
+    // 服务端写的文字带上本地化的键：英文界面的 App 显示英文（见 push.ts localize）
+    loc: {
+      title: ["⏸ %@ 暂停检查", watch.name],
+      body: ["连续 %@ 次等了 %@ 秒都没有回应，先停下常规检查，之后每天试一次；有回应了自动恢复。\n%@", String(PAUSE_AFTER_TIMEOUTS), String(FETCH_TIMEOUT_MS / 1000), watch.url],
+    },
     level: "active",
     id: `watch-${watch.id}-paused`,
     watchId: watch.id,

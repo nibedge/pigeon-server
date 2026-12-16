@@ -66,7 +66,7 @@ console.log("\n★ 群机器人格式推到 /{key}：按结构读、按原来那
     json: { msg_type: "post", content: { post: { zh_cn: { title: "项目更新", content: [[{ tag: "text", text: "有更新：" }, { tag: "a", text: "请查看", href: "https://www.example.com/" }]] } } } },
   });
   p = lastPush();
-  check("msg_type post：标题、链接写成 Markdown、第一个链接当点击链接", p.alert.title === "项目更新" && p.alert.body === "有更新：[请查看](https://www.example.com/)" && p.sent.url === "https://www.example.com/", JSON.stringify(p));
+  check("msg_type post：标题、链接写成 Markdown（锁屏上是纯文字、链接留着地址，原文带 fmt=md）、第一个链接当点击链接", p.alert.title === "项目更新" && p.alert.body === "有更新：请查看（https://www.example.com/）" && p.sent.markdown === "有更新：[请查看](https://www.example.com/)" && p.sent.fmt === "md" && p.sent.url === "https://www.example.com/", JSON.stringify(p));
 
   await call(env, "POST", `/${a.key}`, {
     json: { msg_type: "interactive", card: { header: { title: { tag: "plain_text", content: "告警" }, template: "red" }, elements: [{ tag: "div", text: { tag: "plain_text", content: "CPU 95%" } }, { tag: "action", actions: [{ tag: "button", text: { content: "看看" }, url: "https://grafana.example/x" }] }] } },
@@ -79,7 +79,7 @@ console.log("\n★ 群机器人格式推到 /{key}：按结构读、按原来那
     json: { msg_type: "interactive", card: JSON.stringify({ schema: "2.0", header: { title: { content: "卡片 2.0" } }, body: { elements: [{ tag: "markdown", content: "**正文** <at id=all></at>" }] } }) },
   });
   p = lastPush();
-  check("interactive 卡片 2.0、card 是字符串：照样读", p.alert.title === "卡片 2.0" && p.alert.body === "**正文** @所有人" && p.level === "time-sensitive", JSON.stringify(p));
+  check("interactive 卡片 2.0、card 是字符串：照样读", p.alert.title === "卡片 2.0" && p.alert.body === "正文 @所有人" && p.sent.markdown === "**正文** @所有人" && p.level === "time-sensitive", JSON.stringify(p));
 
   r = await call(env, "POST", `/${a.key}`, {
     json: { username: "监控", content: "@everyone", embeds: [{ title: "❌ 官网 掉线", color: 16711680, fields: [{ name: "Service Name", value: "官网" }, { name: "Error", value: "timeout" }] }] },
@@ -96,7 +96,7 @@ console.log("\n★ 群机器人格式推到 /{key}：按结构读、按原来那
     json: { text: "<!channel> 线上 *挂了* 看 <https://status.example|状态页>", blocks: [{ type: "section", text: { type: "mrkdwn", text: "<!channel> 线上 *挂了* 看 <https://status.example|状态页>" } }] },
   });
   p = lastPush();
-  check("★ blocks：<url|文字> → Markdown 链接，*加粗* → **加粗**，<!channel> → @所有人", p.alert.body === "@所有人 线上 **挂了** 看 [状态页](https://status.example)", JSON.stringify(p.alert));
+  check("★ blocks：<url|文字> → Markdown 链接，*加粗* → **加粗**，<!channel> → @所有人（锁屏上是纯文字，原文在 markdown）", p.alert.body === "@所有人 线上 挂了 看 状态页（https://status.example）" && p.sent.markdown === "@所有人 线上 **挂了** 看 [状态页](https://status.example)", JSON.stringify(p));
   check("★ <!channel> → 时效性", p.level === "time-sensitive");
   check("★ 成功回纯文字 ok", r.status === 200 && r.text === "ok" && (r.headers.get("content-type") ?? "").startsWith("text/plain"), `${r.status} ${r.text}`);
 
@@ -157,7 +157,7 @@ console.log("\n★ 群机器人的兼容地址：换个域名就行");
   const env = makeEnv();
   const a = await newAccount(env);
   let r = await call(env, "POST", `/cgi-bin/webhook/send?key=${a.key}`, { json: { msgtype: "markdown", markdown: { content: "# 构建失败\n**main** 分支" } } });
-  check("★ /cgi-bin/webhook/send?key= → 推出去、回 errcode 0", r.json?.errcode === 0 && lastPush().alert.title === "构建失败" && lastPush().alert.body === "**main** 分支", r.text);
+  check("★ /cgi-bin/webhook/send?key= → 推出去、回 errcode 0", r.json?.errcode === 0 && lastPush().alert.title === "构建失败" && lastPush().alert.body === "main 分支" && lastPush().sent.markdown === "**main** 分支", r.text);
   r = await call(env, "POST", `/robot/send?access_token=${a.key}&timestamp=1690000000000&sign=abc%3D`, { json: { msgtype: "text", text: { content: "签名参数不看" } } });
   check("★ /robot/send?access_token=…&timestamp&sign → 签名参数不看，照推", r.json?.errcode === 0 && lastPush().alert.body === "签名参数不看", r.text);
   r = await call(env, "POST", `/open-apis/bot/v2/hook/${a.key}`, { json: { timestamp: "1690000000", sign: "abc", msg_type: "text", content: { text: "来自 msg_type 地址" } } });
@@ -208,7 +208,7 @@ console.log("\n★ 国内推送服务的参数写法");
   await call(env, "POST", `/${a.key}`, { json: { title: "t", short: "一句摘要", desp: "正文" } });
   check("short 当副标题", lastPush().alert.subtitle === "一句摘要" && lastPush().alert.body === "正文");
   r = await call(env, "POST", `/${a.key}`, { json: { token: "别家令牌", title: "t", content: "<p><b>粗</b></p><p>第二段 <a href='https://x.example'>链接</a></p>", template: "html", channel: "ch1", topic: "g1" } });
-  check("★ template=html：HTML 转成文字（加粗、链接保留成 Markdown）", lastPush().alert.body === "**粗**\n\n第二段 [链接](https://x.example)", JSON.stringify(lastPush().alert.body));
+  check("★ template=html：HTML 转成文字（锁屏上是纯文字、链接留着地址；加粗、链接保留在 Markdown 原文里）", lastPush().alert.body === "粗\n\n第二段 链接（https://x.example）" && lastPush().sent.markdown === "**粗**\n\n第二段 [链接](https://x.example)" && lastPush().sent.fmt === "md", JSON.stringify(lastPush().sent));
   check("★ 别家特有的参数列进 ignored，值不进推送", JSON.stringify(r.json?.data?.ignored) === JSON.stringify(["token", "channel", "topic"]) && !JSON.stringify(apns.at(-1)).includes("别家令牌"), r.text);
   await call(env, "POST", `/${a.key}`, { json: { token: "x", title: "t", content: "默认也是 <br>HTML" } });
   check("带着 token、没写 template、正文像 HTML：按 HTML 转", lastPush().alert.body === "默认也是\nHTML", JSON.stringify(lastPush().alert.body));
@@ -236,6 +236,65 @@ console.log("\n★ 国内推送服务的参数写法");
     !htmlToText(`${"字".repeat(MAX_HTML_CHARS - 3)}<a href="https://x.example">链接</a>`).includes("<"));
   check("截的地方正好在 emoji 中间：不留下半个",
     !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(htmlToText(`${"字".repeat(MAX_HTML_CHARS - 1)}😀${"x".repeat(10)}`)));
+
+  // Markdown 转纯文字、判断有没有 Markdown 在 /push 查 key 之前就要跑：一行几万个不闭合的「[」原先每个都扫到行尾，
+  // 60 KB 要一两秒 CPU。一起量的还有标题、尖括号写法那几条同样的毛病
+  const { markdownPlain, hasInlineMarkdown, plainTitle, fromAngleMarkup, fromAtTags, looksLikeHtml } = await load("compat/text");
+  for (const unit of ["[", "![", "[a", "<font", "<p", "<http:", "<at", "<@"]) {
+    const line = unit.repeat(Math.ceil((64 * 1024) / unit.length));
+    const started = performance.now();
+    markdownPlain(line);
+    hasInlineMarkdown(line);
+    plainTitle(line);
+    fromAngleMarkup(line);
+    fromAtTags(line);
+    looksLikeHtml(line);
+    const ms = Math.round(performance.now() - started);
+    check(`★ 64 KB 一行不闭合的 ${unit}：转纯文字、认 Markdown 都在 200 毫秒内（原先是平方级，要一两秒）`, ms < 200, `${ms}ms`);
+  }
+  // 一长串后面没有换行的空格、制表符，一长串反引号，同样是平方级的：行尾空格、换行压空格、去冒号、行内代码那几条
+  // 原先每个位置都要扫到这一串的尽头。前后夹上字，免得被首尾去空白、代码块围栏先拿掉
+  const { tidy, labelled, splitTitle } = await load("compat/text");
+  for (const unit of [" ", "\t", "`"]) {
+    const line = `a${unit.repeat(64 * 1024)}b`;
+    const started = performance.now();
+    markdownPlain(line);
+    hasInlineMarkdown(line);
+    plainTitle(line);
+    tidy(line);
+    labelled(line, "v");
+    splitTitle(line);
+    htmlToText(line);
+    const ms = Math.round(performance.now() - started);
+    check(`★ 64 KB 夹在中间的一串 ${JSON.stringify(unit)}：转纯文字、标题、字段名都在 200 毫秒内（原先是平方级，要一秒多）`, ms < 200, `${ms}ms`);
+  }
+  const { robotMessage } = await load("compat/robot");
+  const spaces = `a${" ".repeat(64 * 1024)}b`;
+  for (const [style, payload] of [
+    ["msgtype", { msgtype: "markdown", markdown: { title: spaces, text: spaces } }],
+    ["msg_type", { msg_type: "post", content: { post: { zh_cn: { title: spaces, content: [[{ tag: "text", text: spaces }]] } } } }],
+    ["embeds", { content: spaces, embeds: [{ title: spaces, description: spaces, fields: [{ name: spaces, value: spaces }] }] }],
+    ["blocks", {
+      text: spaces,
+      blocks: [{ type: "header", text: { text: spaces } }, { type: "section", text: { text: spaces } }],
+      attachments: [{ title: spaces, text: spaces, fields: [{ title: spaces, value: spaces }] }],
+    }],
+  ]) {
+    const started = performance.now();
+    robotMessage(style, payload);
+    const ms = Math.round(performance.now() - started);
+    check(`★ 群机器人格式（${style}）标题、正文是夹着 64 KB 空格的一行：200 毫秒内转完（原先要好几秒）`, ms < 200, `${ms}ms`);
+  }
+  check("★ 链接留着地址：「文字 (地址)」，中文后面用全角括号",
+    markdownPlain("改了 **12** 个文件，[PR](https://git.example/231)") === "改了 12 个文件，PR (https://git.example/231)"
+      && markdownPlain("[查看日志](https://ci.example/job/1)") === "查看日志（https://ci.example/job/1）",
+    markdownPlain("改了 **12** 个文件，[PR](https://git.example/231)"));
+  check("文字就是地址的只写一遍；页内锚点只留文字；图片只留说明",
+    markdownPlain("[https://a.example](https://a.example)") === "https://a.example" && markdownPlain("[上面](#top)") === "上面"
+      && markdownPlain("![截图](https://i.example/x.png)") === "截图");
+  check("地址里的 _ * 不当强调，原样留着", markdownPlain("[a](https://x.example/_f_/*b*)") === "a (https://x.example/_f_/*b*)"
+    && markdownPlain("<https://x.example/_f_>") === "https://x.example/_f_", markdownPlain("[a](https://x.example/_f_/*b*)"));
+  check("hasInlineMarkdown 照样认得链接", hasInlineMarkdown("看 [这里](https://x.example)") && !hasInlineMarkdown("[[[ 没有链接"));
   await call(env, "POST", `/${a.key}`, { json: { title: "t", content: JSON.stringify({ cpu: "95%", host: { name: "db-1" } }), template: "json" } });
   check("★ template=json：正文排成「键：值」", lastPush().alert.body === "cpu：95%\nhost.name：db-1", JSON.stringify(lastPush().alert.body));
   await call(env, "POST", `/${a.key}`, { json: { content: "<p>x</p>", contentType: 2 } });
@@ -312,7 +371,7 @@ console.log("\n★ 别家格式里的 Markdown、字段、链接：换成锁屏�
   let p = lastPush();
   check("★ 标题里的 <font> 去掉", p.alert.title === "日报 09-27", p.alert.title);
   check("★ * + 列表换成「• 」，分隔线、代码块围栏、表格分隔行去掉，表格一行排成「a · b」；*强调* 不当列表",
-    p.alert.body === "• 完成：3\n• 进行中：2\n———\nmake test\n服务 · 状态\napi · ✅\n*强调* 不是列表", JSON.stringify(p.alert.body));
+    p.alert.body === "• 完成：3\n• 进行中：2\n———\nmake test\n服务 · 状态\napi · ✅\n强调 不是列表", JSON.stringify(p.alert.body));
   check("原文照样放在 markdown 里", p.sent.markdown?.includes("| :--- | :---: |"), p.sent.markdown);
 
   await call(env, "POST", `/${a.key}`, {
@@ -337,7 +396,7 @@ console.log("\n★ 别家格式里的 Markdown、字段、链接：换成锁屏�
   await call(env, "POST", `/api/webhooks/1/${a.key}`, { json: { content: "@everyone 第一行\n第二行" } });
   check("★ embeds 地址只收到 content：第一行当标题、@everyone → 时效性", lastPush().alert.title === "@所有人 第一行" && lastPush().alert.body === "第二行" && lastPush().level === "time-sensitive", JSON.stringify(lastPush()));
   await call(env, "POST", `/services/T/B/${a.key}`, { json: { text: "<!channel> 数据库切换完成 <https://ops.example/1|详情>" } });
-  check("★ blocks 地址只收到 text：<!channel>、<url|文字> 照样转", lastPush().alert.body === "@所有人 数据库切换完成 [详情](https://ops.example/1)" && lastPush().level === "time-sensitive", JSON.stringify(lastPush()));
+  check("★ blocks 地址只收到 text：<!channel>、<url|文字> 照样转", lastPush().alert.body === "@所有人 数据库切换完成 详情（https://ops.example/1）" && lastPush().sent.markdown === "@所有人 数据库切换完成 [详情](https://ops.example/1)" && lastPush().level === "time-sensitive", JSON.stringify(lastPush()));
   await call(env, "POST", `/services/T/B/${a.key}`, { json: { text: "信鸽的正文", title: "信鸽的标题" } });
   check("兼容地址收到带 title 的：仍按信鸽自己的参数读", lastPush().alert.title === "信鸽的标题" && lastPush().alert.body === "信鸽的正文");
 

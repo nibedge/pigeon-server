@@ -1,4 +1,4 @@
-import type { Channel, Env, PushParams } from "./types";
+import type { Channel, Env, PushParams, TextParam } from "./types";
 
 /**
  * 群组明文推送的违禁词过滤。
@@ -34,7 +34,7 @@ export const DEFAULT_BLOCKLIST: readonly string[] = [
 ];
 
 /** 过滤看的字段：用户在通知上直接看得到的文字 */
-const FIELDS: (keyof PushParams)[] = ["title", "subtitle", "body", "markdown"];
+const FIELDS: TextParam[] = ["title", "subtitle", "body", "markdown"];
 
 /**
  * 词表缓存这么久：群组推送不必每条都多读一次 KV，改了词表一分钟内生效。

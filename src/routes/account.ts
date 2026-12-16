@@ -67,6 +67,7 @@ import { forgetTokens, retireKey } from "../tokens";
 import { parsePolicy, suspensionRejection } from "../policy";
 import { announceAck, buildPayload, cancelRepeat, defaultParamValue, deliver, PARAM_KEYS, pushHeaders } from "../push";
 import { onAckCallback } from "../receipts";
+import { clearMissed, deferAccountMissedClear, deferMissedClear } from "../missed";
 import { defaultsRejection, MAX_DEFAULT_VALUE } from "../actions";
 import { allow } from "../ratelimit";
 import { fail, ok, tooMany } from "../respond";
@@ -151,10 +152,17 @@ function channelView(channel: Channel, viewerId: string, stat?: PushStat | null)
     // 作为群建的：成员还没加入时，App 也要把它放在群组里
     ...((channel.group || channel.scope === "group") ? { group: true } : {}),
     // 不再给 member_send：群组只接收推送。旧记录上留着的 memberSend 也不给 —— 1.1 (155) 的 App 据此给成员显示发消息的入口
+    // 加密密钥换过才给版本号（没有 = 1）。只是个数字，不是秘密；旧版 App 不认识，忽略
+    ...(channel.e2eVersion && channel.e2eVersion > 1 ? { e2e_version: channel.e2eVersion } : {}),
   };
   // key 是推送凭据。成员只接收，不给他看 —— 否则任何成员都能冒用这个地址
   // 往群里推消息，「只有创建者能管理这个地址」就成了空话。
-  return role === "owner" ? { ...view, key: channel.key } : view;
+  if (role === "owner") return { ...view, key: channel.key };
+  // 换群密钥的包裹只给在册成员：他们拿手里的旧密钥解开、换上新的（见 handleRotateE2eKey）。
+  // 群主的设备由主密钥直接派生，用不着；被移出的人看不到这个通道，也就拿不到
+  return channel.e2eSteps?.length
+    ? { ...view, e2e_steps: channel.e2eSteps.map((s) => ({ v: s.v, wrapped: s.w })) }
+    : view;
 }
 
 /** 对外只暴露必要字段 —— secretHash 绝不能出现在任何响应里 */
@@ -183,6 +191,8 @@ async function accountView(env: Env, account: Account) {
       added_at: d.addedAt,
       // 登记了实时活动的开始令牌：只回前 12 位，App 据此核对服务端记着的是不是本机现在这个（见 live.ts）
       ...(d.activityStartToken ? { activity_start_token_prefix: d.activityStartToken.slice(0, 12) } : {}),
+      // 开着离线补收（见 missed.ts）。没开、旧 App 登记的设备没有这个字段
+      ...(d.missed ? { missed: true } : {}),
     })),
     channels: channels.map((c) => channelView(c, account.id, stats.get(c.id))),
   };
@@ -367,6 +377,8 @@ export async function handleDeleteAccount(
   await forgetAccountDevices(env, auth);
   if (env.SECURITY) await env.SECURITY.deleteIdentity(auth.id, env.SECURITY_CONTEXT);
   await deleteAccount(env, auth);
+  // 离线补收存着的 deleteAccount 已经删了一遍；别处正在推的几条读到的还是删之前的账号，会再存进来：过一会儿 cron 再删一遍
+  if (auth.devices.some((d) => d.missed)) await deferAccountMissedClear(env, auth.id);
   // 地址已经失效了，这一步失败只留下一条没人读的记录
   await Promise.all(owned.map((id) => forgetGroup(env, id).catch(() => {})));
   await Promise.all(owned.map((id) => forgetTokens(env, id).catch(() => {})));
@@ -516,6 +528,12 @@ export async function handleRemoveDevice(
   if (request.headers.get("x-pigeon-client")) await markRemovedDevice(env, auth.id, removed.token);
   auth.devices = auth.devices.filter((d) => d !== removed);
   await putAccount(env, auth);
+  // 离线补收替它存着的消息：设备都不在账号里了，不等它们过期。删不掉也不影响移除（最多 72 小时自己过期）。
+  // 正在别处推的几条读到的还是移除之前的账号，会再存进来：过一会儿 cron 再删一遍（见 missed.ts deferMissedClear）
+  if (removed.missed) {
+    await clearMissed(env, auth.id, removed.token).catch((err) => console.error("移除设备时清离线补收出错", err));
+    await deferMissedClear(env, auth.id, removed.token);
+  }
   return ok(await accountView(env, auth));
 }
 
@@ -696,6 +714,66 @@ export async function handleRotateKey(
   // 墓碑立不成不影响换地址：旧地址照样推不进来，只是回的是 404
   await retireKey(env, channel, oldKey).catch(() => {});
   return ok({ key });
+}
+
+/** 一个通道最多留几步换群密钥的包裹。成员的设备隔了这么多次都没打开过 App，就只能请群主重新邀请 */
+export const MAX_E2E_STEPS = 10;
+/** 版本号的上限：防一个写坏的客户端把数字推到不像样 */
+const MAX_E2E_VERSION = 1_000_000;
+
+/**
+ * POST /account/{id}/channels/{cid}/e2e —— 换端到端加密密钥（密钥泄露之后）。仅创建者。
+ *
+ * 请求体 { from: 当前版本号, wrapped?: 新密钥用当前密钥包好的 base64url }。
+ * 服务端只做三件事，碰不到任何密钥：
+ * - 版本号加一（App 据此派生新密钥，见 types.ts Channel.e2eVersion）。from 对不上回 409：
+ *   同一个人的两台设备前后脚各换一次，后一台拿着过时的版本号，再加一就跳过了一版
+ * - 给了 wrapped 就记成一步（群组用）：在册成员的设备拿旧密钥解开换上，见 channelView。
+ *   已经有成员的通道不带 wrapped 回 409：成员手里只有旧密钥，换完就再也解不开新消息。
+ *   App 按自己看到的通道决定带不带，看到的是还没人加入时的样子就会漏带 —— 409 让它刷新一下再换
+ * - 作废现有的全部邀请，不只是群组的：个人通道也能发邀请（国际服务发邀请不会把通道标成群组），
+ *   旧邀请链接 # 后面带的是旧密钥 —— 拿着它进来的人要么顺着包裹换到新密钥，要么只有旧密钥、什么都解不开；
+ *   密钥泄露多半就是链接泄露，留着它等于留着门
+ */
+export async function handleRotateE2eKey(
+  request: Request,
+  env: Env,
+  accountId: string,
+  channelId: string,
+): Promise<Response> {
+  const auth = await requireAuth(request, env, accountId);
+  if (auth instanceof Response) return auth;
+  const body = await readJSON(request);
+  const from = body.from;
+  if (typeof from !== "number" || !Number.isInteger(from) || from < 1 || from >= MAX_E2E_VERSION) {
+    return fail(400, "from 应为通道现在的密钥版本号（正整数）");
+  }
+  const wrapped = body.wrapped;
+  if (wrapped !== undefined && wrapped !== null && (typeof wrapped !== "string" || !WRAPPED_RE.test(wrapped))) {
+    return fail(400, "wrapped 格式不对");
+  }
+  return withStorageMutation(env, async () => {
+    const channel = await requireChannel(env, auth, channelId, true);
+    if (channel instanceof Response) return channel;
+    const current = channel.e2eVersion ?? 1;
+    if (from !== current) {
+      return fail(409, "加密密钥刚在别的设备上换过了。刷新一下再看要不要再换", { e2e_version: current });
+    }
+    // 有成员（群主以外的人）却没带包裹：在册成员换不到新密钥
+    if (typeof wrapped !== "string" && channel.memberIds.some((id) => id !== channel.ownerId)) {
+      return fail(409, "这个通道已经有成员了，换密钥要连同给成员的新密钥一起交。刷新一下再换", { e2e_version: current });
+    }
+    const next = current + 1;
+    channel.e2eVersion = next;
+    if (typeof wrapped === "string") {
+      channel.e2eSteps = [...(channel.e2eSteps ?? []), { v: next, w: wrapped }].slice(-MAX_E2E_STEPS);
+    }
+    await putChannel(env, channel);
+    const state = await getGroupState(env, channel.id);
+    const revoked = await revokeAllInvites(env, state);
+    await saveGroupState(env, channel.id, state);
+    return ok({ e2e_version: next, revoked_invites: revoked, ...(await accountView(env, auth)) });
+  });
 }
 
 // ── 群组 ────────────────────────────────────────────────────────────

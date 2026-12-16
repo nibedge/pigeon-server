@@ -42,7 +42,7 @@ ${pageMeta(host, "/support", "Help & Support — Pigeon", "Help with notificatio
 <p class="meta">Pigeon · Last updated ${updated}</p>
 
 <div class="callout">
-  <p><strong>Most tasks are available in the App:</strong> report content from message details or group settings; find blocking controls and contact details under Settings → Privacy &amp; Security; delete your account under Settings → Account. Browse the questions below, or <a href="#contact">contact us</a> if you need help.</p>
+  <p><strong>Most tasks are available in the App:</strong> report content from message details or group settings; find blocking controls and contact details under Settings → Privacy &amp; Security; delete your account under Settings → Account. In newer versions of the App, Settings → Help &amp; Feedback has these questions and a notification checkup, and “Report a Problem” emails us with diagnostics you can review and edit before sending; they never include push URLs or keys. Browse the questions below, or <a href="#contact">contact us</a> if you need help.</p>
 </div>
 
 <h2>Frequently asked questions</h2>
@@ -74,8 +74,11 @@ ${pageMeta(host, "/support", "Help & Support — Pigeon", "Help with notificatio
 <h3>How do I stop repeated reminders?</h3>
 <p>Tap “Got it, stop reminding” or “I'm on it” on the notification. Alternatively, send <code>status=resolved</code> with the same id, for example: <code>curl https://${site}/{key} -d id=db-01 -d status=resolved --data-urlencode "body=Recovered"</code>. Reminders stop after at most one hour.</p>
 
+<h3>I don’t want messages kept on my phone</h3>
+<p>Turn off “Save to History” in that channel’s My Settings, or turn it off for every channel under Settings → Message History. Notifications still appear and verification codes are still recognized; messages just aren’t saved to this phone’s history. A push sent with <code>isArchive=0</code> isn’t saved either.</p>
+
 <h3>Are pushes rate limited?</h3>
-<p>Yes. To keep runaway scripts from flooding your notifications, each channel accepts approximately 60 messages per minute. Excess requests receive <code>429</code>; try again after a minute.</p>
+<p>Yes. To keep runaway scripts from flooding your notifications, each channel alerts normally for the first 60 messages in a minute; further messages are delivered silently (no sound, screen stays off, still in Notification Center and history). Beyond 300 a minute, requests receive <code>429</code>; try again after a minute.</p>
 
 <h3>Can I host my own server?</h3>
 <p>The server is <a href="${SOURCE_URL}">open source</a> and can be deployed for research or auditing. However, iOS pushes must be signed with the App developer's key. The official Pigeon App only receives pushes from ${site}; a server deployed by someone else cannot push to it. Use end-to-end encryption if you do not want the server to see your content.</p>
@@ -91,7 +94,7 @@ ${pageMeta(host, "/support", "Help & Support — Pigeon", "Help with notificatio
 
 <h2 id="delete">Delete your account and data</h2>
 <ul>
-  <li><strong>Delete your entire account:</strong> open Settings → Account → Delete Account. Your server-side account, device push tokens, channels you created (including memberships and invitations), and your name in other people's groups are deleted immediately. History on this device is also cleared. This cannot be undone.</li>
+  <li><strong>Delete your entire account:</strong> open Settings → Account → Delete Account. Your server-side account, device push tokens, channels you created (including memberships and invitations), and your name in other people's groups are deleted immediately. History on this device is also cleared, and if Save History to My iCloud is on, that account's history in iCloud is deleted too. This cannot be undone.</li>
   <li><strong>Remove just one device:</strong> swipe left on that device under Settings → My Devices.</li>
   <li><strong>Before uninstalling the App,</strong> delete your account or remove this device in Settings. Uninstalling alone does not immediately remove the server-side push token; the server must first learn that delivery has failed. See the <a href="/privacy">Privacy Policy</a> for the full removal process.</li>
   <li><strong>Lost your phone or cannot access your account?</strong> Open Pigeon on another device with the same Apple ID, then remove the lost device under Settings → My Devices, or delete the account. If neither is possible, <a href="#contact">contact us</a>.</li>

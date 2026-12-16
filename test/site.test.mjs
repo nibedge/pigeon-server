@@ -10,6 +10,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import http from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
 import worker from "../.test-build/s3web/index.mjs";
 import { ACK_TTL_SECONDS, INVITE_TTL_SECONDS, REPORT_TTL_SECONDS } from "../.test-build/s3web/db.mjs";
 import { REPORTS_PER_HOUR } from "../.test-build/s3web/groups.mjs";
@@ -354,7 +355,50 @@ console.log("\n★ 几处指路文案");
   check("★ 再加入被拦，路径写成「设置 → 隐私与安全 → 已屏蔽」", again.status === 403 && again.json?.message?.includes("「设置 → 隐私与安全 → 已屏蔽」"), again.text);
 
   const send = plain((await call(makeEnv({ APNS_KEY_P8: "" }), "GET", "/send")).text);
-  check("发送页如实写明重复提醒的暂存", send.includes("只有通道设了重复提醒时，会暂存到提醒结束（最长约 70 分钟）"));
+  check("发送页如实写明重复提醒的暂存", send.includes("通道设了重复提醒时，会暂存到提醒结束（最长约 70 分钟）"));
+  check("★ 发送页也写明离线补收的暂存（不再说「不会保存」）", send.includes("开着「离线补收」时，会替那台设备暂存到它报告收到（最长 72 小时）") && !send.includes("不会保存"));
+  const sendEn = plain((await call(makeEnv({ APNS_KEY_P8: "" }), "GET", "/send?lang=en")).text);
+  check("英文发送页同样", sendEn.includes("Offline Catch-Up") && sendEn.includes("72 hours") && !sendEn.includes("released right after"));
+}
+
+console.log("\n★ 四份隐私政策说的是同一件事：离线补收、iCloud 历史、头像缓存、APNs 过期时间");
+{
+  const env = makeEnv();
+  const zh = plain((await call(env, "GET", "/privacy?lang=zh")).text);
+  const en = plain((await call(env, "GET", "/privacy?lang=en")).text);
+  // 大陆服务的两份在 runtime/node/mainland-pages.ts，只依赖 src/respond.ts：单独打一份包
+  const out = join(ROOT, ".test-build/mainland-pages.mjs");
+  await build({ entryPoints: [join(ROOT, "runtime/node/mainland-pages.ts")], bundle: true, format: "esm", outfile: out, logLevel: "error" });
+  const { mainlandPage } = await import(out);
+  const cnZh = plain(await mainlandPage("/privacy", false).text());
+  const cnEn = plain(await mainlandPage("/en/privacy", false).text());
+  for (const [name, text, facts] of [
+    ["国际服务·中文", zh, ["「离线补收」", "默认开", "你自己的通道", "最长 72 小时", "服务端随即删除", "关掉离线补收、移除这台设备或删除账号时，存着的立即删除", "自己建的群一律不存",
+      "历史存到我的 iCloud", "默认关着", "不经过 Pigeon 的服务器", "云上贵州", "关掉并删除 iCloud 里的", "几台设备规则都一样时 iCloud 里也跟着清理，不一样时 iCloud 里的留着", "退出登录、删除账号时，App 删掉全部图标缓存和登记给 iOS 的记录", "APNs 过期时间"]],
+    ["国际服务·英文", en, ["Offline Catch-Up", "on by default", "your own channels", "at most 72 hours", "the server then deletes those copies", "Turning off Offline Catch-Up, removing the device, or deleting your account deletes the stored copies immediately", "never stored",
+      "Save History to My iCloud", "off by default", "never passes through Pigeon's servers", "GCBD", "Turn Off and Delete from iCloud", "removed from iCloud only when every device with iCloud history on uses the same setting, otherwise the iCloud copy is kept", "When you sign out or delete your account, the App deletes all cached icons", "APNs expiration"]],
+    ["大陆服务·中文", cnZh, ["「离线补收」默认开启", "您自己的个人通道", "最多暂存72小时", "设备报告收到、关闭该功能、移除设备或注销账号时删除", "群组消息不暂存", "撤回记号",
+      "历史存到我的 iCloud", "默认关闭", "不经过 Pigeon 服务器", "云上贵州", "同时删除 iCloud 中的副本", "各台设备规则一致时同步清理，不一致时 iCloud 中的副本保留", "退出登录或注销账号时，App 删除全部图标缓存和登记给 iOS 的记录", "APNs 过期时间"]],
+    ["大陆服务·英文", cnEn, ["Offline Catch-Up is on by default", "your own personal channels", "at most 72 hours", "deleted when the device reports receiving them, the feature is turned off, the device is removed or the account is deleted", "group messages are not held", "retraction marker",
+      "Save History to My iCloud", "off by default", "never passes through Pigeon's servers", "GCBD", "delete the iCloud copy", "removed from iCloud only when every device with iCloud history on uses the same setting, otherwise the iCloud copy is kept", "When you sign out or delete your account, the app deletes all cached icons", "APNs expiration"]],
+  ]) {
+    const missing = facts.filter((fact) => !text.includes(fact));
+    check(`★ ${name}：离线补收默认开、只存自己的个人通道、最长 72 小时、收到或关掉即删；iCloud 历史、头像缓存的清理、ttl 交给 APNs 都写到了`, missing.length === 0, missing.join(" | "));
+  }
+  // 按保留规则清理的，只在开着 iCloud 历史的几台设备规则一样时才在 iCloud 里删（App 的 CloudHistoryPlan.prunesFollow）
+  check("★ 不再说按保留规则清理的一律从 iCloud 里删", !zh.includes("按保留规则清理的，iCloud 里也删") && !en.includes("expired or cleaned up by your retention setting are removed from iCloud too")
+    && !cnZh.includes("过期或按保留规则清理的消息同步删除") && !cnEn.includes("expired or cleaned up by your retention setting are removed from iCloud too"));
+  check("★ 不再说通知历史「只存在你自己的设备上」", !zh.includes("只存在你自己的设备上") && !en.includes("only on your own devices") && !en.includes("Notification history stays on your devices."));
+  check("★ 不再说普通通知一律不设 APNs 过期时间", !zh.includes("普通通知未显式设置") && !en.includes("do not explicitly set an APNs") && !cnZh.includes("当前普通通知未显式指定") && !cnEn.includes("currently do not specify"));
+  check("大陆两份不再说正文「默认不持久化」", !cnZh.includes("默认不持久化") && !cnEn.includes("not persisted by default"));
+  // 链接铃声和图片一样从发送方的地址直接下载（只在自己建的通道里），加入的群一律不下（App 的 RemoteSound）
+  const linkSound = [
+    ["国际服务·中文", zh, ["链接铃声（soundUrl）", "IP 地址", "加入的群组一律不下载链接铃声"]],
+    ["国际服务·英文", en, ["link sounds (soundUrl)", "IP address", "groups you join never download link sounds"]],
+    ["大陆服务·中文", cnZh, ["链接铃声（soundUrl）", "IP 地址", "加入的群组不下载链接铃声"]],
+    ["大陆服务·英文", cnEn, ["link sounds (soundUrl)", "IP address", "groups you join never download link sounds"]],
+  ].flatMap(([name, text, facts]) => facts.filter((fact) => !text.includes(fact)).map((fact) => `${name}: ${fact}`));
+  check("★ 四份都写明：自己建的通道的链接铃声从发送方地址直接下载、对方看得到 IP 和时间，加入的群不下载", linkSound.length === 0, linkSound.join(" | "));
 }
 
 // ── 删除账号时连带删掉自己群的管控状态 ────────────────────────────────

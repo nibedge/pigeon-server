@@ -336,8 +336,8 @@ console.log("\n★ 子请求预算");
 {
   const plain = [{ devices: [device("p1", { start: false }), device("p2", { start: false })] }];
   const withLive = [{ devices: [device("p1"), device("p2", { start: false })] }];
-  check("没登记开始令牌：预算和以前一样", deliveryCost(plain) === 12 + 3 * 2, String(deliveryCost(plain)));
-  check("★ 登记了的设备另算（读写记录 + 每台推送、删令牌）", deliveryCost(withLive) === 12 + 3 * 2 + 4 + 3, String(deliveryCost(withLive)));
+  check("没登记开始令牌：预算和以前一样", deliveryCost(plain) === 14 + 3 * 2, String(deliveryCost(plain)));
+  check("★ 登记了的设备另算（读写记录 + 每台推送、删令牌）", deliveryCost(withLive) === 14 + 3 * 2 + 4 + 3, String(deliveryCost(withLive)));
 }
 
 console.log("\n★ 监控告警沿用通道默认值里的 live");

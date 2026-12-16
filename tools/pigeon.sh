@@ -7,15 +7,20 @@
 #
 # 选项写在 send / run 后面、命令之前：
 #   --level passive|active|timeSensitive   --id <同一件事的标识>   --url <点开的链接>   --group <分组>
-#   --repeat <分钟>（每隔几分钟再提醒，直到有人点「知道了」）   --status firing|resolved
+#   --repeat <分钟>（每隔几分钟再提醒，直到有人点「知道了」）   --status firing|resolved   --sound <铃声>
+#   --encrypt（必须加密：没设加密密钥就报错，不发明文）
 #   run 另有：--title <标题>（默认是命令本身）  --quiet（成功时静默送达，只有失败才响）
 #
 # 推送 key：环境变量 PIGEON_KEY，或者文件 ~/.config/pigeon/key 的第一行。写 key、发送令牌（st_ 开头）
 # 或整个推送地址都行，在 Pigeon App 的通道设置里复制。key 经标准输入交给 curl，不出现在命令行参数里（别人用 ps 看不到）。
 # 自建或测试时用 PIGEON_SERVER 换服务器地址（默认 https://nfo.im）。
 #
+# 端到端加密：设了通道加密密钥（环境变量 PIGEON_E2E_KEY，或者文件 ~/.config/pigeon/e2e-key 的第一行，
+# 在 App 的「通道设置 → 端到端加密」里复制），标题、正文、链接就在这台机器上加密好再发，服务器只经手密文。
+# 加密用这台机器上的 node；没有 node 用 python3（要装 cryptography 库）。两样都没有就报错，不会悄悄发明文。
+# 加了 --encrypt 却没设密钥，同样报错。
+#
 # 只用 POSIX sh、curl 和系统自带的命令，不装任何依赖；整个文件就是全部实现，可以逐行审计。
-# 推出去的内容以明文经过服务器；需要端到端加密，用 /tools/pigeon-send.mjs。
 
 set -u
 
@@ -30,9 +35,11 @@ usage() {
   pigeon send [选项] "标题" "正文"       推一条；只给一个参数时它是正文，正文写 - 就从标准输入读
   pigeon run [选项] -- 命令 参数…        跑命令，结束后把成功或失败推到手机上
 选项：
-  --level passive|active|timeSensitive  --id <标识>  --url <链接>  --group <分组>
+  --level passive|active|timeSensitive  --id <标识>  --url <链接>  --group <分组>  --sound <铃声>
   --repeat <分钟>  --status firing|resolved  --title <标题>（run 用）  --quiet（run 成功时静默送达）
+  --encrypt（必须加密，没设加密密钥就报错）
 推送 key：环境变量 PIGEON_KEY，或 ~/.config/pigeon/key 的第一行（在 Pigeon App 的通道设置里复制；发送令牌也行）
+加密密钥：环境变量 PIGEON_E2E_KEY，或 ~/.config/pigeon/e2e-key 的第一行；设了就自动加密（要 node 或 python3）
 EOF
 }
 
@@ -45,6 +52,8 @@ opt_repeat=""
 opt_status=""
 opt_title=""
 opt_quiet=""
+opt_sound=""
+opt_encrypt=""
 
 # ── 推送 key 与地址 ──────────────────────────────────────────────────
 
@@ -94,7 +103,7 @@ deliver() {
         st_*) ;;
         *)
           if [ "${#key}" -ge 43 ]; then
-            die "PIGEON_KEY 看起来是通道加密密钥，不是推送 key：推送 key 在推送地址里 ${SERVER#*://}/ 后面那一段"
+            die "PIGEON_KEY 看起来是通道加密密钥，不是推送 key：推送 key 在推送地址里 ${SERVER#*://}/ 后面那一段；加密密钥请放进 PIGEON_E2E_KEY"
           fi
           ;;
       esac
@@ -103,17 +112,32 @@ deliver() {
       ;;
   esac
 
+  # 设了加密密钥：标题、正文、链接先在这台机器上加密，下面只发密文
+  sealed=""
+  read_e2e_key
+  if [ -n "$e2e" ]; then
+    sealed=$(seal "$1" "$2" "$opt_url") || exit 2
+  elif [ -n "$opt_encrypt" ]; then
+    die "加了 --encrypt，但没有加密密钥：设环境变量 PIGEON_E2E_KEY，或者写进 ~/.config/pigeon/e2e-key（在 App 的「通道设置 → 端到端加密」里复制）"
+  fi
+
   out=$(
     {
       printf 'url = "%s"\n' "$(quote "$target")"
       [ -z "$auth" ] || printf 'header = "Authorization: Bearer %s"\n' "$auth"
       printf 'header = "User-Agent: pigeon.sh/1"\n'
-      field title "$1"
-      field body "$2"
+      if [ -n "$sealed" ]; then
+        field ciphertext "$(printf '%s\n' "$sealed" | sed -n '1p')"
+        field iv "$(printf '%s\n' "$sealed" | sed -n '2p')"
+      else
+        field title "$1"
+        field body "$2"
+        field url "$opt_url"
+      fi
       field level "$opt_level"
       field id "$opt_id"
-      field url "$opt_url"
       field group "$opt_group"
+      field sound "$opt_sound"
       field repeat "$opt_repeat"
       field status "$opt_status"
       printf 'silent\nshow-error\nmax-time = 20\nretry = 2\n'
@@ -130,6 +154,90 @@ deliver() {
   return 1
 }
 
+# ── 端到端加密 ───────────────────────────────────────────────────────
+
+# 读出通道加密密钥：PIGEON_E2E_KEY 优先，其次配置文件。没有就是空（发明文）
+read_e2e_key() {
+  e2e=${PIGEON_E2E_KEY:-}
+  if [ -z "$e2e" ]; then
+    file="${XDG_CONFIG_HOME:-$HOME/.config}/pigeon/e2e-key"
+    if [ -r "$file" ]; then
+      e2e=$(sed -n '1p' "$file" | tr -d ' \t\r\n')
+    fi
+  fi
+}
+
+# 加密用的 Node 程序：和 pigeon-send.mjs 同一种格式（AES-256-GCM，12 字节随机 nonce，密文后接 16 字节标签）。
+# 正文从标准输入读，标题、链接、密钥从环境变量读：都不出现在命令行参数里。
+# 推送最多 4KB、密文没法截短：明文 JSON 超过 1900 字节就截短正文，免得服务端整条拒收
+SEAL_NODE='
+const c = require("crypto");
+const s = (process.env.PIGEON_E2E_KEY || "").trim().replace(/-/g, "+").replace(/_/g, "/");
+const k = Buffer.from(s + "=".repeat((4 - (s.length % 4)) % 4), "base64");
+if (k.length !== 32) { console.error("pigeon：加密密钥应为 32 字节，请从 App 的「端到端加密」里原样复制"); process.exit(3); }
+const o = {};
+if (process.env.PIGEON_T) o.title = process.env.PIGEON_T;
+let body = require("fs").readFileSync(0, "utf8");
+if (process.env.PIGEON_U) o.url = process.env.PIGEON_U;
+const chars = Array.from(body);
+let keep = chars.length;
+const fit = () => { if (body) o.body = body; return Buffer.byteLength(JSON.stringify(o)); };
+while (fit() > 1900 && keep > 0) { keep = Math.floor(keep * 0.9); body = chars.slice(0, keep).join("") + "…（已截断）"; }
+const iv = c.randomBytes(12);
+const x = c.createCipheriv("aes-256-gcm", k, iv);
+const ct = Buffer.concat([x.update(JSON.stringify(o), "utf8"), x.final(), x.getAuthTag()]);
+process.stdout.write(ct.toString("base64") + "\n" + iv.toString("base64") + "\n");
+'
+
+# 没有 node 时的 Python 版，同一种格式。要 cryptography 库（很多发行版和 NAS 自带）
+SEAL_PYTHON='
+import base64, json, os, sys
+try:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+except ImportError:
+    sys.stderr.write("pigeon：python3 缺少 cryptography 库：pip3 install cryptography，或者装上 Node.js\n")
+    sys.exit(4)
+s = os.environ.get("PIGEON_E2E_KEY", "").strip().replace("-", "+").replace("_", "/")
+try:
+    k = base64.b64decode(s + "=" * ((4 - len(s) % 4) % 4))
+except Exception:
+    k = b""
+if len(k) != 32:
+    sys.stderr.write("pigeon：加密密钥应为 32 字节，请从 App 的「端到端加密」里原样复制\n")
+    sys.exit(3)
+o = {}
+if os.environ.get("PIGEON_T"):
+    o["title"] = os.environ["PIGEON_T"]
+body = sys.stdin.buffer.read().decode("utf-8", "replace")
+if os.environ.get("PIGEON_U"):
+    o["url"] = os.environ["PIGEON_U"]
+full = body
+keep = len(full)
+def size():
+    if body:
+        o["body"] = body
+    return len(json.dumps(o, ensure_ascii=False).encode("utf-8"))
+while size() > 1900 and keep > 0:
+    keep = keep * 9 // 10
+    body = full[:keep] + "…（已截断）"
+iv = os.urandom(12)
+ct = AESGCM(k).encrypt(iv, json.dumps(o, ensure_ascii=False).encode("utf-8"), None)
+print(base64.b64encode(ct).decode())
+print(base64.b64encode(iv).decode())
+'
+
+# 加密标题（$1）、正文（$2）、链接（$3），输出两行：密文、nonce（都是 base64）
+seal() {
+  if command -v node >/dev/null 2>&1; then
+    printf '%s' "$2" | PIGEON_E2E_KEY="$e2e" PIGEON_T="$1" PIGEON_U="$3" node -e "$SEAL_NODE"
+  elif command -v python3 >/dev/null 2>&1; then
+    printf '%s' "$2" | PIGEON_E2E_KEY="$e2e" PIGEON_T="$1" PIGEON_U="$3" python3 -c "$SEAL_PYTHON"
+  else
+    say "设了加密密钥，但这台机器上没有 node 也没有 python3，加密不了。没有发出去（不会悄悄发明文）"
+    return 1
+  fi
+}
+
 # ── 选项 ─────────────────────────────────────────────────────────────
 
 # 解析选项，剩下的参数留给调用方。选项后面少了值、不认识的选项：报错退出（退出码 2）
@@ -137,7 +245,7 @@ parse_options() {
   consumed=0
   while [ $# -gt 0 ]; do
     case $1 in
-      --level | --id | --url | --group | --repeat | --status | --title)
+      --level | --id | --url | --group | --repeat | --status | --title | --sound)
         [ $# -ge 2 ] || die "$1 后面少了值"
         case $1 in
           --level) opt_level=$2 ;;
@@ -147,12 +255,18 @@ parse_options() {
           --repeat) opt_repeat=$2 ;;
           --status) opt_status=$2 ;;
           --title) opt_title=$2 ;;
+          --sound) opt_sound=$2 ;;
         esac
         shift 2
         consumed=$((consumed + 2))
         ;;
       --quiet)
         opt_quiet=1
+        shift
+        consumed=$((consumed + 1))
+        ;;
+      --encrypt)
+        opt_encrypt=1
         shift
         consumed=$((consumed + 1))
         ;;

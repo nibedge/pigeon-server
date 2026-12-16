@@ -87,8 +87,25 @@ check("解开密文就是标题和正文", opened.title === "磁盘满了" && op
 
 check("参数名不分大小写（--isarchive）", cli([URL_, "--key", keyText, "--body", "b", "--isarchive", "0", "--dry-run"]).json?.isArchive === "0");
 
-const image = cli([URL_, "--key", keyText, "--body", "b", "--image", "https://x/y.png", "--dry-run"]);
-check("★ 认得但还不支持的（--image）→ 退出码 2 并说明为什么", image.code === 2 && image.err.includes("--image") && image.err.includes("加密"), image.err);
+const sealOpen = (json) => {
+  const raw = Buffer.from(json.ciphertext, "base64");
+  const d = createDecipheriv("aes-256-gcm", key, Buffer.from(json.iv, "base64"));
+  d.setAuthTag(raw.subarray(raw.length - 16));
+  return JSON.parse(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString("utf8"));
+};
+const rich = cli([URL_, "--key", keyText, "--body", "b", "--image", "https://x.example/y.png", "--icon", "https://x.example/i.png", "--copy", "482913",
+  "--autoCopy", "1", "--sound_url", "https://tts.example/a.mp3", "--call", "1", "--ttl", "600", "--action", "alert", "--dry-run"]);
+const richSealed = rich.json ? sealOpen(rich.json) : {};
+check("★ --image --icon --copy --autoCopy --soundUrl 一起加密进密文（App 接上了），明文里看不到", rich.code === 0 && richSealed.image === "https://x.example/y.png" &&
+  richSealed.icon === "https://x.example/i.png" && richSealed.copy === "482913" && richSealed.autoCopy === "1" && richSealed.sound_url === "https://tts.example/a.mp3" &&
+  !rich.out.includes("x.example") && !rich.out.includes("482913"), rich.err + JSON.stringify(richSealed));
+check("★ 链接铃声在密文里叫 sound_url（和 payload 顶层一致）", richSealed.soundUrl === undefined && richSealed.sound_url !== undefined);
+check("★ --call --ttl --action 明文带出去（服务端投递要用）", rich.json?.call === "1" && rich.json?.ttl === "600" && rich.json?.action === "alert" && richSealed.call === undefined);
+const httpImage = cli([URL_, "--key", keyText, "--body", "b", "--image", "http://x.example/y.png", "--dry-run"]);
+check("★ 图片不是 https → 退出码 2：服务端看不到密文，替不了你检查", httpImage.code === 2 && httpImage.err.includes("--image") && httpImage.err.includes("https"), httpImage.err);
+const mdOnly = cli([URL_, "--key", keyText, "--markdown", "**磁盘满了**", "--dry-run"]);
+const mdSealed = mdOnly.json ? sealOpen(mdOnly.json) : {};
+check("★ 只给 --markdown：密文里正文也放一份，旧版 App 有字可看", mdOnly.code === 0 && mdSealed.markdown === "**磁盘满了**" && mdSealed.body === "**磁盘满了**", mdOnly.err + JSON.stringify(mdSealed));
 const stray = cli([URL_, "--key", keyText, "--body", "磁盘", "满了", "--dry-run"]);
 check("多出来的参数（值里有空格没加引号）→ 退出码 2", stray.code === 2 && stray.err.includes("满了") && stray.err.includes("引号"), stray.err);
 const dangling = cli([URL_, "--key", keyText, "--body", "b", "--repeat"]);

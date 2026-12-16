@@ -6,6 +6,7 @@
  * 文件名以 api 开头只是为了让 run-api.sh 顺带跑它；它不用 BASE，不连本地 wrangler dev。
  */
 import { spawn } from "node:child_process";
+import { createDecipheriv } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -110,6 +111,37 @@ console.log("\n★ 命令包装器 tools/pigeon.sh");
     check("--help 打印用法、退出码 0", r.code === 0 && r.out.includes("用法"));
     r = await run(shell, ["run"]);
     check("run 后面没有命令 → 退出码 2", r.code === 2);
+
+    // 端到端加密：设了通道加密密钥就在本机加密（有 node 用 node），只发密文
+    const e2eKey = Buffer.alloc(32, 5);
+    const opened = (form) => {
+      const raw = Buffer.from(form.ciphertext, "base64");
+      const d = createDecipheriv("aes-256-gcm", e2eKey, Buffer.from(form.iv, "base64"));
+      d.setAuthTag(raw.subarray(raw.length - 16));
+      return JSON.parse(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString("utf8"));
+    };
+    r = await run(shell, ["send", "--level", "timeSensitive", "--url", "https://x.example", "--sound", "alert_siren", "磁盘满了", "剩余 3%\n第二行"], { PIGEON_KEY: "testKey_123456", PIGEON_E2E_KEY: e2eKey.toString("base64url") });
+    last = got.at(-1);
+    const sealedForm = last?.form ?? {};
+    check("★ 设了 PIGEON_E2E_KEY：只发密文和 nonce，标题、正文、链接不以明文出现", r.code === 0 && sealedForm.ciphertext && sealedForm.iv && sealedForm.title === undefined &&
+      sealedForm.body === undefined && sealedForm.url === undefined && sealedForm.level === "timeSensitive" && sealedForm.sound === "alert_siren", `${r.code} ${r.err} ${JSON.stringify(sealedForm)}`);
+    let content = {};
+    try { content = opened(sealedForm); } catch { content = {}; }
+    check("★ 和 pigeon-send 同一种格式：拿通道密钥解得开，内容原样", content.title === "磁盘满了" && content.body === "剩余 3%\n第二行" && content.url === "https://x.example", JSON.stringify(content));
+    writeFileSync(join(home, ".config/pigeon/e2e-key"), `${e2eKey.toString("base64url")}\n`);
+    r = await run(shell, ["send", "从文件读加密密钥"], { PIGEON_KEY: "testKey_123456" });
+    check("加密密钥也能从 ~/.config/pigeon/e2e-key 读", r.code === 0 && got.at(-1)?.form.ciphertext && got.at(-1)?.form.body === undefined, JSON.stringify(got.at(-1)?.form));
+    writeFileSync(join(home, ".config/pigeon/e2e-key"), "");
+    const before = got.length;
+    r = await run(shell, ["send", "--encrypt", "x"], { PIGEON_KEY: "testKey_123456" });
+    check("★ --encrypt 却没有加密密钥：退出码 2，什么也不发", r.code === 2 && r.err.includes("PIGEON_E2E_KEY") && got.length === before, `${r.code} ${r.err}`);
+    r = await run(shell, ["send", "x"], { PIGEON_KEY: "testKey_123456", PIGEON_E2E_KEY: "short" });
+    check("加密密钥不对：退出码 2，什么也不发", r.code === 2 && r.err.includes("32 字节") && got.length === before, `${r.code} ${r.err}`);
+    r = await run(shell, ["send", "很长", "-"], { PIGEON_KEY: "testKey_123456", PIGEON_E2E_KEY: e2eKey.toString("base64url") }, "磁盘".repeat(3000));
+    const long = got.at(-1)?.form ?? {};
+    let longContent = {};
+    try { longContent = opened(long); } catch { longContent = {}; }
+    check("★ 太长的正文先截短：密文放得进一条推送（密文没法在服务端截）", r.code === 0 && long.ciphertext.length < 2800 && longContent.body?.endsWith("…（已截断）"), `${long.ciphertext?.length} ${r.err}`);
   }
   server.close();
 }

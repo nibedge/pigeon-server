@@ -87,6 +87,8 @@ export function applyQuietHours(params: PushParams): PushParams {
   delete quieted.sound;
   delete quieted.call;
   delete quieted.volume;
+  // 链接铃声（一段语音）也是铃声：静默的消息不去下载、不播放
+  delete quieted.soundUrl;
   return quieted;
 }
 
@@ -208,7 +210,20 @@ const PLAINTEXT_FIELDS: [keyof PushParams, string][] = [
   ["url", "链接"],
   ["tags", "标签"],
   ["copy", "复制内容"],
+  // 链接铃声多半是这条消息念出来的语音，也是内容
+  ["soundUrl", "链接铃声"],
 ];
+
+/**
+ * 只收加密的通道里以明文带着的图片地址：不拒收（旧脚本一直这么发，旧版 App 也只认明文的图片），
+ * 但说一声 —— 服务器和图片所在的服务器都看得到这个地址。新版 App 能从密文里取图片、图标
+ */
+export function plaintextNotes(channel: Pick<Channel, "policy">, own: PushParams): string[] {
+  if (!channel.policy?.e2eOnly || !own.ciphertext) return [];
+  return (["image", "icon"] as const)
+    .filter((field) => own[field])
+    .map((field) => `这个通道只收加密消息，${field} 却是明文：服务器看得到这个地址。新版 App 支持把它一起加密进密文`);
+}
 
 /**
  * 通道要求端到端加密、而这条消息带着明文 —— 返回拒收的理由；没问题返回 null。

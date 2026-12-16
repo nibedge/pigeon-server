@@ -11,8 +11,7 @@ import {
 import { explainFailures } from "../apns";
 import { contentRejection } from "../contentfilter";
 import { clearAck } from "../db";
-import { allow } from "../ratelimit";
-import { cancelRepeat, deliver, deliveryCost, scopedMessageId, withDefaults } from "../push";
+import { cancelRepeat, countPush, deliver, deliveryCost, scopedMessageId, withDefaults } from "../push";
 import { fail, ok, retryLater } from "../respond";
 import { limitToToken, senderOptions, senderRefusal, tokenIdScope, type SendToken } from "../tokens";
 import type { Account, Channel, Env, PushParams } from "../types";
@@ -103,6 +102,8 @@ export async function deliverAlertGroup(
   recipients: Account[],
   body: unknown,
   token?: SendToken,
+  /** 入口那一条已经超过了每分钟的软上限（见 push.ts pushGate）：第一条静默送达 */
+  firstQuiet = false,
 ): Promise<Response> {
   const key = seenKey(channel.id, await groupDigestOf(body));
   const seen = await loadSeen(env, key);
@@ -133,9 +134,15 @@ export async function deliverAlertGroup(
       throttledBy = "token";
       return false;
     }
-    if (index > 0 && !(await allow(env.RL_PUSH, `push:${channel.id}`))) {
-      throttledBy = "channel";
-      return false;
+    // 超过软上限的照推、静默送达；超过硬上限才停下（见 push.ts countPush）
+    let quiet = index === 0 && firstQuiet;
+    if (index > 0) {
+      const gate = await countPush(env, channel.id);
+      if (gate === "hard") {
+        throttledBy = "channel";
+        return false;
+      }
+      quiet = gate === "soft";
     }
     const limited = limitToToken(withDefaults(channel, params), token);
     const merged = limited.params;
@@ -145,7 +152,7 @@ export async function deliverAlertGroup(
       refused.add(params.id);
       return true;
     }
-    const report = await deliver(env, channel, recipients, merged, senderOptions(token, channel));
+    const report = await deliver(env, channel, recipients, merged, { ...senderOptions(token, channel), ...(quiet ? { throttled: true } : {}) });
     devices = Math.max(devices, report.results.length);
     for (const w of [...limited.warnings, ...(report.warnings ?? [])]) if (!warnings.includes(w)) warnings.push(w);
     const entry: Sent = { id: params.id, status, delivered: report.delivered };

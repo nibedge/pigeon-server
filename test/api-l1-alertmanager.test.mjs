@@ -38,7 +38,7 @@ console.log("\n★ Alertmanager：每条告警单独一条消息");
   check("★ critical → 时效性、warning → 普通", pushed[0]?.aps["interruption-level"] === "time-sensitive" && pushed[1]?.aps["interruption-level"] === "active");
   check("★ 标题、副标题写着机器和「本组 2 条触发」", pushed[0]?.aps.alert.title === "🔴 触发 · HighCPU" && pushed[0]?.aps.alert.subtitle === "db-1:9100 · critical · 本组 2 条触发", JSON.stringify(pushed[0]?.aps.alert));
   check("★ 点开是 runbook_url", pushed[0]?.url === "https://runbook.example/cpu");
-  check("同一组叠在一起（同一个 thread-id）", pushed[0]?.aps["thread-id"] === pushed[1]?.aps["thread-id"] && pushed[0]?.aps["thread-id"].startsWith("alertmanager-"));
+  check("同一组叠在一起（同一个 thread-id：「通道 id:分组」）", pushed[0]?.aps["thread-id"] === pushed[1]?.aps["thread-id"] && /^[^:]+:alertmanager-/.test(pushed[0]?.aps["thread-id"] ?? ""), pushed[0]?.aps["thread-id"]);
   check("status=firing", pushed.every((x) => x.status === "firing"));
   check("响应列出每条的 id 和送达数", r.status === 200 && r.json?.data?.messages?.length === 2 && r.json.data.delivered === 2, r.text);
 

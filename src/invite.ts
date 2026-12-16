@@ -1,4 +1,5 @@
 import { STORE_ID, storeURL } from "./appstore";
+import type { SiteLanguage } from "./publicsite";
 import type { Channel, Invite } from "./types";
 
 const ESCAPES: Record<string, string> = {
@@ -42,21 +43,76 @@ export function inAppBrowser(userAgent: string): boolean {
  * 页面只露出通道名、群主的显示名和人数。推送 key 绝不出现在这里：拿到邀请的人可以加入
  * 接收，但不能往群里推消息。
  */
+/** 邀请页的文字：中文、英文两版（看浏览器的语言，见 publicsite.ts siteLanguage）。App 里的名字照英文界面写 */
+const INVITE_TEXT = {
+  zh: {
+    eyebrow: "群组邀请",
+    goneTitle: "邀请已失效",
+    goneText: "这个邀请码不存在或已经过期（邀请码有效期 7 天）。请让群主在 Pigeon 里重新生成一个。",
+    owner: (name: string) => `由 ${name} 创建 · `,
+    meta: (people: number, days: number) => `${people} 人在接收这个通道的通知 · 还有 ${days} 天有效`,
+    hint: "在这里点「用 Pigeon 打开」可能没反应：点右上角 ···，选「在 Safari 中打开」，再点一次。",
+    join: (name: string) => `加入「${name}」`,
+    open: "用 Pigeon 打开",
+    // 1.0、1.1 和之后的版本都要找得到：前两版在「群组」页（1.0 直接摆着按钮，1.1 收进它右上角的 ＋），
+    // 之后「群组」页拿掉了，收进「消息」页右上角的 ＋。以按钮的名字为准，入口在括号里按新旧版交代
+    manual: "打不开的话，复制完整的邀请链接，在 Pigeon 里点「加入群组」（新版在「消息」页右上角的 ＋ 里，旧版在「群组」页），粘贴进去：",
+    copy: "复制完整邀请链接",
+    e2e: "这个群的消息是端到端加密的，密钥只在完整链接里：请用复制的链接加入。只输邀请码的话，收到的消息会解不开。",
+    code: "也可以在同一处手动输入邀请码：",
+    receiveOnly: "加入后你只接收通知，看不到推送地址，也不能往群里发消息。",
+    leave: "群主可以移除成员，你也可以随时退出。",
+    get: "还没装 Pigeon？",
+    store: "去 App Store 下载",
+    soon: "即将上架 App Store",
+    limitedTitle: "请稍后再试",
+    limitedText: "你所在的网络打开邀请页太频繁了。请过一分钟再刷新这一页。",
+    terms: "使用条款",
+    help: "帮助",
+    query: "",
+  },
+  en: {
+    eyebrow: "GROUP INVITE",
+    goneTitle: "This invite has expired",
+    goneText: "This invite code doesn’t exist or has expired (codes last 7 days). Ask the group owner to create a new one in Pigeon.",
+    owner: (name: string) => `Created by ${name} · `,
+    meta: (people: number, days: number) => `${people} ${people === 1 ? "person receives" : "people receive"} this channel’s notifications · valid for ${days} more ${days === 1 ? "day" : "days"}`,
+    hint: "“Open in Pigeon” may not work here: tap ··· in the top-right corner, choose “Open in Safari”, then tap it again.",
+    join: (name: string) => `Join “${name}”`,
+    open: "Open in Pigeon",
+    manual: "If it doesn’t open, copy the full invite link, then in Pigeon tap Join Group (in newer versions it’s under ＋ in the top-right corner of Messages; in older versions it’s on the Groups tab) and paste it:",
+    copy: "Copy full invite link",
+    e2e: "Messages in this group are end-to-end encrypted, and the key is only in the full link. Join with the copied link: if you only enter the code, messages you receive can’t be decrypted.",
+    code: "You can also enter the invite code there:",
+    receiveOnly: "After joining you only receive notifications. You can’t see the push URL or send messages to the group.",
+    leave: "The owner can remove members, and you can leave at any time.",
+    get: "Don’t have Pigeon yet?",
+    store: "Download on the App Store",
+    soon: "Coming soon to the App Store",
+    limitedTitle: "Please try again later",
+    limitedText: "Your network opened invite pages too often. Refresh this page in a minute.",
+    terms: "Terms",
+    help: "Help",
+    query: "?lang=en",
+  },
+};
+
 export function invitePage(
   host: string,
   code: string,
   invite: Invite | null,
   channel: Channel | null,
   ownerName?: string,
-  { now = Date.now(), userAgent = "" }: { now?: number; userAgent?: string } = {},
+  { now = Date.now(), userAgent = "", language = "zh" }: { now?: number; userAgent?: string; language?: SiteLanguage } = {},
 ): InvitePage {
+  const t = INVITE_TEXT[language];
   if (!invite || !channel) {
     return {
       status: 404,
-      html: shell(host, "邀请已失效", `
-<p class="eyebrow">群组邀请</p>
-<h1>邀请已失效</h1>
-<p class="lede">这个邀请码不存在或已经过期（邀请码有效期 7 天）。请让群主在 Pigeon 里重新生成一个。</p>`),
+      html: shell(host, t.goneTitle, `
+<p class="eyebrow">${t.eyebrow}</p>
+<h1>${t.goneTitle}</h1>
+<p class="lede">${t.goneText}</p>`, language),
     };
   }
 
@@ -64,35 +120,35 @@ export function invitePage(
   const people = channel.memberIds.length + 1;
   const daysLeft = Math.max(1, Math.ceil((invite.expiresAt - now) / 86_400_000));
   // 群主是谁：只凭群名，很难判断这个邀请是不是认识的人发来的。显示名是用户自己起的，照样要转义
-  const owner = ownerName ? `由 ${escapeHtml(ownerName)} 创建 · ` : "";
+  const owner = ownerName ? t.owner(escapeHtml(ownerName)) : "";
   // code 已经过 getInvite 的字母表校验，只含大写字母和数字，可以直接拼
   const hint = inAppBrowser(userAgent)
-    ? `<p class="hint" role="note">在这里点「用 Pigeon 打开」可能没反应：点右上角 ···，选「在 Safari 中打开」，再点一次。</p>\n`
+    ? `<p class="hint" role="note">${t.hint}</p>\n`
     : "";
   return {
     status: 200,
-    html: shell(host, `加入「${name}」`, `
-${hint}<p class="eyebrow">群组邀请</p>
+    html: shell(host, t.join(name), `
+${hint}<p class="eyebrow">${t.eyebrow}</p>
 <h1>${name}</h1>
-<p class="meta">${owner}${people} 人在接收这个通道的通知 · 还有 ${daysLeft} 天有效</p>
-<a class="open" id="open" href="pigeon://invite?c=${code}">用 Pigeon 打开</a>
+<p class="meta">${owner}${t.meta(people, daysLeft)}</p>
+<a class="open" id="open" href="pigeon://invite?c=${code}">${t.open}</a>
 <div class="manual">
-  <p>打不开的话，复制完整的邀请链接，在 Pigeon 的「群组」页里点「加入群组」（新版在右上角的 ＋ 里），粘贴进去：</p>
-  <button type="button" class="copy" id="copy" hidden>复制完整邀请链接</button>
+  <p>${t.manual}</p>
+  <button type="button" class="copy" id="copy" hidden>${t.copy}</button>
   <p class="copied" id="copied" role="status" aria-live="polite"></p>
-  <p class="e2e" id="e2e" hidden>这个群的消息是端到端加密的，密钥只在完整链接里：请用复制的链接加入。只输邀请码的话，收到的消息会解不开。</p>
-  <p>也可以在同一处手动输入邀请码：</p>
+  <p class="e2e" id="e2e" hidden>${t.e2e}</p>
+  <p>${t.code}</p>
   <code class="code">${grouped(code)}</code>
 </div>
 <ul class="notes">
-  <li>加入后你只接收通知，看不到推送地址，也不能往群里发消息。</li>
-  <li>群主可以移除成员，你也可以随时退出。</li>
+  <li>${t.receiveOnly}</li>
+  <li>${t.leave}</li>
 </ul>
 <div class="get">
-  <p>还没装 Pigeon？</p>
-  ${downloadButton()}
+  <p>${t.get}</p>
+  ${downloadButton(language)}
 </div>
-<script>${INVITE_SCRIPT}</script>`),
+<script>${INVITE_SCRIPT}</script>`, language),
     scripts: [INVITE_SCRIPT],
   };
 }
@@ -115,9 +171,13 @@ export const INVITE_SCRIPT = `
   var button = document.getElementById("copy");
   var status = document.getElementById("copied");
   button.hidden = false;
+  // 英文页（<html lang="en">）说英文；测试里的假页面没有 documentElement，按中文
+  var en = (document.documentElement && document.documentElement.lang) === "en";
 
   function copied() {
-    status.textContent = "已复制。打开 Pigeon →「群组」→「加入群组」（新版在右上角的 ＋ 里），粘贴即可。";
+    status.textContent = en
+      ? "Copied. Open Pigeon, tap Join Group (under ＋ in the top-right corner of Messages in newer versions, on the Groups tab in older ones) and paste it."
+      : "已复制。打开 Pigeon，点「加入群组」（新版在「消息」页右上角的 ＋ 里，旧版在「群组」页），粘贴即可。";
   }
   // 应用内的浏览器常常不给用剪贴板接口，退回老办法；再不行就把链接摆出来让人长按复制
   function fallback() {
@@ -133,7 +193,7 @@ export const INVITE_SCRIPT = `
     try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
     document.body.removeChild(box);
     if (ok) copied();
-    else status.textContent = "没能自动复制，请长按选中这个链接手动复制：" + link;
+    else status.textContent = (en ? "Couldn’t copy automatically. Press and hold to select this link and copy it: " : "没能自动复制，请长按选中这个链接手动复制：") + link;
   }
   button.addEventListener("click", function () {
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(link).then(copied, fallback);
@@ -143,33 +203,37 @@ export const INVITE_SCRIPT = `
 `;
 
 /** 同一个网络打开邀请页太频繁：多半是在挨个试邀请码 */
-export function rateLimitedInvitePage(host: string): InvitePage {
+export function rateLimitedInvitePage(host: string, language: SiteLanguage = "zh"): InvitePage {
+  const t = INVITE_TEXT[language];
   return {
     status: 429,
-    html: shell(host, "请稍后再试", `
-<p class="eyebrow">群组邀请</p>
-<h1>请稍后再试</h1>
-<p class="lede">你所在的网络打开邀请页太频繁了。请过一分钟再刷新这一页。</p>`),
+    html: shell(host, t.limitedTitle, `
+<p class="eyebrow">${t.eyebrow}</p>
+<h1>${t.limitedTitle}</h1>
+<p class="lede">${t.limitedText}</p>`, language),
   };
 }
 
-/** 下载入口：上架了给 App Store 按钮，没上架就如实说「即将上架」 */
-function downloadButton(): string {
+/** 下载入口：上架了给 App Store 按钮，没上架就如实说「即将上架」。连接页（connect.ts）也用 */
+export function downloadButton(language: SiteLanguage): string {
   const store = storeURL();
+  const t = INVITE_TEXT[language];
   return store
-    ? `<a class="get-btn" href="${store}">去 App Store 下载</a>`
-    : `<span class="get-soon">即将上架 App Store</span>`;
+    ? `<a class="get-btn" href="${store}">${t.store}</a>`
+    : `<span class="get-soon">${t.soon}</span>`;
 }
 
-function shell(host: string, title: string, main: string): string {
+/** 邀请页这一套外框（样式、页脚、智能横幅）。连接页（connect.ts）也套它 */
+export function shell(host: string, title: string, main: string, language: SiteLanguage = "zh"): string {
   // 装了 App 的手机会被通用链接直接送进 App；智能横幅是给没装的人看的顶部提示
   const banner = STORE_ID ? `<meta name="apple-itunes-app" content="app-id=${STORE_ID}">` : "";
-  return shellWith(host, title, main, banner);
+  return shellWith(host, title, main, banner, language);
 }
 
-function shellWith(host: string, title: string, main: string, banner: string): string {
+function shellWith(host: string, title: string, main: string, banner: string, language: SiteLanguage): string {
+  const t = INVITE_TEXT[language];
   return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${language === "en" ? "en" : "zh-CN"}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -233,7 +297,7 @@ ${banner}
 <body>
 <main class="wrap">
 ${main}
-<footer>Pigeon · ${escapeHtml(host)} · <a href="/terms">使用条款</a> · <a href="/support">帮助</a></footer>
+<footer>Pigeon · ${escapeHtml(host)} · <a href="/terms${t.query}">${t.terms}</a> · <a href="/support${t.query}">${t.help}</a></footer>
 </main>
 </body>
 </html>`;

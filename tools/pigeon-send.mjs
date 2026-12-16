@@ -2,41 +2,50 @@
 /**
  * pigeon-send —— 把一条消息端到端加密后推给 Pigeon。
  *
- * 标题、正文、链接、标签在这台机器上就加密好了（AES-256-GCM），Pigeon 服务器和 Apple
+ * 标题、正文、链接、图片、复制内容这些在这台机器上就加密好了（AES-256-GCM），Pigeon 服务器和 Apple
  * 只经手密文，只有装着这个通道密钥的手机能解开。
  *
  *   node pigeon-send.mjs <推送地址> --key <通道加密密钥> --title "磁盘满了" --body "剩余 3%"
  *
- * 可选：--subtitle  --url  --tags warning,prod  --level passive|active|timeSensitive|critical
- *       --id <同一件事的标识>  --status firing|resolved  --group <分组>  --sound <铃声>
- *       --repeat <分钟>（每隔几分钟再响一次，直到有人处理）  --isArchive 0（不存进 App 历史）
- *       --live 1（带 --id 和 --status firing 时，在接收者的锁屏和灵动岛上开一个实时活动）
+ * 加密的（消息内容）：--title --subtitle --body --markdown --url --tags warning,prod
+ *       --copy <一键复制的内容>  --autoCopy 1  --image <https 大图>  --icon <https 小图>  --soundUrl <https 音频>
+ * 不加密的（服务端投递时要用）：--level passive|active|timeSensitive|critical
+ *       --id <同一件事的标识>  --status firing|resolved  --group <分组>  --sound <铃声>  --call 1（连响约 30 秒）
+ *       --repeat <分钟>（每隔几分钟再响一次，直到有人处理）  --isArchive 0（不存进 App 历史）  --ttl <秒>（到期自动删除）
+ *       --action none|alert  --live 1（带 --id 和 --status firing 时，在接收者的锁屏和灵动岛上开一个实时活动）
  *       --dry-run（只打印，不发送）
+ * 图片、图标、链接铃声要新版 App 才会从密文里取出来；旧版 App 照样显示标题和正文。
+ * 只给 --markdown 时，正文也放一份原文，旧版 App 照样有字可看。
  * 撤回：node pigeon-send.mjs <推送地址> --delete --id <原消息的 id>（只发 id，用不着密钥）
  *
  * 通道加密密钥在 App 的「通道设置 → 端到端加密」里复制；也可以放在环境变量 PIGEON_KEY 里，
  * 免得留在 shell 历史中。拼错或不认识的参数直接报错（退出码 2），不会悄悄丢掉。
+ * 密钥泄露后在 App 里「更换加密密钥」：这里换成新密钥。旧密钥发来的消息 App 只再认 7 天，历史里标着「旧密钥」。
  * 只用 Node 18+ 自带的模块、不装任何依赖；整个文件就是全部实现，可以逐行审计。
  */
 import { createCipheriv, randomBytes } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 /** 加密的字段：消息内容本身 */
-const CONTENT_FIELDS = ["title", "subtitle", "body", "url", "tags"];
-/** 不加密的字段：服务端投递时要用（级别、折叠 id、事件状态、分组、铃声、重复提醒、是否存进历史、实时活动） */
-const PLAIN_FIELDS = ["level", "id", "status", "group", "sound", "repeat", "isArchive", "live"];
+const CONTENT_FIELDS = ["title", "subtitle", "body", "markdown", "url", "tags", "copy", "autoCopy", "image", "icon", "soundUrl"];
+/** 密文 JSON 里的键名：和推送参数同名，只有链接铃声写成 sound_url（和 payload 顶层一致） */
+const SEALED_NAME = { soundUrl: "sound_url" };
+/** 必须是 https 的：服务端看不到密文，替不了你检查 */
+const HTTPS_FIELDS = ["image", "icon", "soundUrl"];
+/** 不加密的字段：服务端投递时要用（级别、折叠 id、事件状态、分组、铃声、连响、重复提醒、是否存进历史、有效期、点击行为、实时活动） */
+const PLAIN_FIELDS = ["level", "id", "status", "group", "sound", "call", "repeat", "isArchive", "ttl", "action", "live"];
 /** 不带值的开关 */
 const SWITCHES = ["delete", "dry-run", "help"];
-/** 服务端认得、但加密消息还不支持的：它们也是内容，得和标题正文一起加密，App 那边还没接上 */
-const UNSUPPORTED = ["image", "icon", "copy", "autoCopy", "markdown"];
 
 const VALUE_FLAGS = ["key", ...CONTENT_FIELDS, ...PLAIN_FIELDS];
-/** 参数名不分大小写：--isarchive 和 --isArchive 一样 */
-const CANONICAL = new Map([...VALUE_FLAGS, ...SWITCHES, ...UNSUPPORTED].map((name) => [name.toLowerCase(), name]));
+/** 参数名不分大小写：--isarchive 和 --isArchive 一样；--sound_url 也认 */
+const CANONICAL = new Map([...VALUE_FLAGS, ...SWITCHES].map((name) => [name.toLowerCase(), name]));
+CANONICAL.set("sound_url", "soundUrl");
 
 const USAGE = [
   "用法：node pigeon-send.mjs <推送地址> --key <通道加密密钥> --title <标题> --body <正文> [--dry-run]",
-  "可选：--subtitle --url --tags --level --id --status --group --sound --repeat <分钟> --isArchive 0 --live 1",
+  "加密的：--subtitle --markdown --url --tags --copy --autoCopy 1 --image --icon --soundUrl",
+  "不加密的：--level --id --status --group --sound --call 1 --repeat <分钟> --isArchive 0 --ttl <秒> --action none|alert --live 1",
   "撤回：node pigeon-send.mjs <推送地址> --delete --id <原消息的 id>",
 ].join("\n");
 
@@ -85,9 +94,6 @@ export function parseArgs(argv) {
     const raw = arg.slice(2);
     const name = CANONICAL.get(raw.toLowerCase());
     if (!name) throw unknownFlag(raw);
-    if (UNSUPPORTED.includes(name)) {
-      throw new UsageError(`--${name} 暂不支持：它也是消息内容，得和标题正文一起加密，App 这边还没接上`);
-    }
     if (SWITCHES.includes(name)) {
       opts[name] = true;
       continue;
@@ -130,8 +136,13 @@ export function buildPayload(opts, keyText = opts.key ?? process.env.PIGEON_KEY)
     if (extra.length) throw new UsageError(`撤回不用带内容，去掉 ${extra.map((f) => `--${f}`).join(" ")}`);
     return { id: opts.id, delete: "1" };
   }
-  if (!keyText || !(opts.title || opts.body)) throw new UsageError(USAGE);
-  const content = Object.fromEntries(CONTENT_FIELDS.filter((f) => opts[f]).map((f) => [f, opts[f]]));
+  if (!keyText || !(opts.title || opts.body || opts.markdown)) throw new UsageError(USAGE);
+  for (const f of HTTPS_FIELDS) {
+    if (opts[f] && !/^https:\/\/\S+$/i.test(opts[f])) throw new UsageError(`--${f} 要写 https 开头的地址`);
+  }
+  const content = Object.fromEntries(CONTENT_FIELDS.filter((f) => opts[f]).map((f) => [SEALED_NAME[f] ?? f, opts[f]]));
+  // 只给了 Markdown：正文也放一份原文。新版 App 按 markdown 显示；旧版 App 不认 markdown，有正文才有字可看
+  if (content.markdown && !content.body) content.body = content.markdown;
   const payload = encrypt(content, decodeKey(keyText));
   for (const f of PLAIN_FIELDS) if (opts[f]) payload[f] = opts[f];
   return payload;

@@ -104,7 +104,7 @@ try {
     let [p] = take().map(view);
     check("★ 回 {errcode:0, errmsg:'ok'}，顺带消息 id", r.status === 200 && r.json?.errcode === 0 && r.json?.errmsg === "ok" && r.json?.id === p?.collapse, r.text);
     check("★ 标题行里的 <font> 去掉：「构建失败 pigeon-server #182」", p?.title === "构建失败 pigeon-server #182", show(p ?? {}));
-    check("★ 引用号、<font> 去掉，链接保留成 Markdown", p?.body === "分支：main\n提交：3f2a9c1 修复重复提醒\n耗时：3 分 12 秒\n\n[查看日志](https://ci.example.com/job/182/console)", JSON.stringify(p?.body));
+    check("★ 引用号、<font> 去掉，链接保留成 Markdown（锁屏上的纯文字留着地址）", p?.body === "分支：main\n提交：3f2a9c1 修复重复提醒\n耗时：3 分 12 秒\n\n查看日志（https://ci.example.com/job/182/console）" && p?.payload.markdown?.includes("[查看日志](https://ci.example.com/job/182/console)") && p?.payload.fmt === "md", JSON.stringify(p?.body));
     check("原文放在 payload 的 markdown 里", typeof p?.payload.markdown === "string" && p.payload.markdown.includes('<font color="comment">main</font>'), p?.payload.markdown);
     check("普通级别、按通道分组、apns-topic 是 App 的 Bundle ID", p?.level === "active" && p?.thread === a.channelId && p?.headers["apns-topic"] === "im.nfo.pigeon" && p?.headers["apns-push-type"] === "alert");
 
@@ -147,7 +147,7 @@ try {
     });
     let [p] = take().map(view);
     check("★ 签名参数不看，照推、回 errcode 0", r.json?.errcode === 0 && p !== undefined, r.text);
-    check("★ 标题取 title，正文里重复的标题行去掉，列表换成「• 」", p?.title === "发布通知" && p?.body === "• 服务：api-gateway\n• 版本：v2.4.1\n• 状态：**成功**\n\n发布人：张三\n\n[查看发布单](https://deploy.example.com/r/991)", JSON.stringify(p?.body));
+    check("★ 标题取 title，正文里重复的标题行去掉，列表换成「• 」", p?.title === "发布通知" && p?.body === "• 服务：api-gateway\n• 版本：v2.4.1\n• 状态：成功\n\n发布人：张三\n\n查看发布单（https://deploy.example.com/r/991）" && p?.payload.markdown?.includes("**成功**"), JSON.stringify(p?.body));
     check("★ isAtAll → 时效性", p?.level === "time-sensitive");
 
     await send("POST", `/robot/send?access_token=${a.key}`, {
@@ -162,7 +162,7 @@ try {
       },
     });
     [p] = take().map(view);
-    check("★ actionCard：按钮上「客户端内打开」的包装拆掉，点开是真地址", p?.title === "待审批：合并请求 #88" && p?.body === "**feat: 重复提醒上限**\n\n作者：李四" && p?.payload.url === "https://git.example.com/mr/88", show(p ?? {}));
+    check("★ actionCard：按钮上「客户端内打开」的包装拆掉，点开是真地址", p?.title === "待审批：合并请求 #88" && p?.body === "feat: 重复提醒上限\n\n作者：李四" && p?.payload.markdown === "**feat: 重复提醒上限**\n\n作者：李四" && p?.payload.url === "https://git.example.com/mr/88", show(p ?? {}));
 
     await send("POST", `/robot/send?access_token=${a.key}`, {
       json: { msgtype: "feedCard", feedCard: { links: [{ title: "周报：9 月第 4 周", messageURL: "https://blog.example.com/w39", picURL: "https://blog.example.com/w39.png" }, { title: "发布说明 v2.4", messageURL: "https://blog.example.com/v24" }] } },
@@ -213,7 +213,7 @@ try {
       },
     });
     [p] = take().map(view);
-    check("post 富文本：标题、链接写成 Markdown 并当点击链接", p?.title === "每日构建报告" && p?.body === "构建 #312 成功\n产物：[下载](https://ci.example.com/a/312)" && p?.payload.url === "https://ci.example.com/a/312" && p?.level === "active", show(p ?? {}));
+    check("post 富文本：标题、链接写成 Markdown 并当点击链接", p?.title === "每日构建报告" && p?.body === "构建 #312 成功\n产物：下载（https://ci.example.com/a/312）" && p?.payload.markdown === "构建 #312 成功\n产物：[下载](https://ci.example.com/a/312)" && p?.payload.url === "https://ci.example.com/a/312" && p?.level === "active", show(p ?? {}));
 
     await send("POST", `/open-apis/bot/v2/hook/${a.key}`, {
       json: {
@@ -232,7 +232,7 @@ try {
       },
     });
     [p] = take().map(view);
-    check("卡片 2.0：副标题、分栏里的文字、按钮的 open_url", p?.subtitle === "prod · 3 个服务" && p?.body === "**api** v2.4.1 ✅\n**web** v1.9.0 ✅\n耗时 **4m12s**" && p?.payload.url === "https://deploy.example.com/r/992", show(p ?? {}));
+    check("卡片 2.0：副标题、分栏里的文字、按钮的 open_url", p?.subtitle === "prod · 3 个服务" && p?.body === "api v2.4.1 ✅\nweb v1.9.0 ✅\n耗时 4m12s" && p?.payload.markdown === "**api** v2.4.1 ✅\n**web** v1.9.0 ✅\n耗时 **4m12s**" && p?.payload.url === "https://deploy.example.com/r/992", show(p ?? {}));
   }
 
   console.log("\n★ embeds 风格（/api/webhooks/{id}/{key}）：Uptime Kuma、Grafana 这类监控发来的");
@@ -278,7 +278,7 @@ try {
     });
     [p] = take().map(view);
     check("★ ?wait=true：回带 id 的消息对象，id 就是通知的 collapse id", r.status === 200 && r.json?.id === p?.collapse && r.json?.type === 0, r.text);
-    check("★ 描述里的列表换成「• 」，@everyone 写成 @所有人、按时效性", p?.body === "@所有人 磁盘告警\n\n**Value:** 96%\n**Labels:**\n• mountpoint = /data\n• instance = nas-01" && p?.level === "time-sensitive", JSON.stringify(p?.body));
+    check("★ 描述里的列表换成「• 」，@everyone 写成 @所有人、按时效性", p?.body === "@所有人 磁盘告警\n\nValue: 96%\nLabels:\n• mountpoint = /data\n• instance = nas-01" && p?.payload.markdown?.includes("**Value:** 96%") && p?.level === "time-sensitive", JSON.stringify(p?.body));
     check("卡片的链接、大图", p?.payload.url === "https://grafana.example.com/alerting/list" && p?.payload.image === "https://grafana.example.com/render/disk.png");
 
     await send("POST", `/api/webhooks/${a.key}`, { json: { content: "备份完成", embeds: [{ description: "耗时 3 分钟，1.2 GB" }] } });
@@ -313,7 +313,7 @@ try {
     let [p] = take().map(view);
     check("★ 回纯文字 ok", r.status === 200 && r.text === "ok" && (r.headers.get("content-type") ?? "").startsWith("text/plain"), r.text);
     check("★ attachments：标题、*加粗* → **加粗**、<url|文字> → Markdown 链接、标题链接当点击链接",
-      p?.title === "[FIRING:2] HighCPU (prod)" && p?.body === "**告警：** CPU 使用率 97% - `critical`\n**主机：** db-01:9100\n**详情：** [CPU 面板](https://grafana.example.com/d/cpu)" && p?.payload.url === "https://am.example.com/#/alerts?receiver=ops",
+      p?.title === "[FIRING:2] HighCPU (prod)" && p?.body === "告警： CPU 使用率 97% - critical\n主机： db-01:9100\n详情： CPU 面板（https://grafana.example.com/d/cpu）" && p?.payload.markdown === "**告警：** CPU 使用率 97% - `critical`\n**主机：** db-01:9100\n**详情：** [CPU 面板](https://grafana.example.com/d/cpu)" && p?.payload.url === "https://am.example.com/#/alerts?receiver=ops",
       show(p ?? {}));
 
     await send("POST", `/services/T0000/B0000/${a.key}`, {
@@ -329,12 +329,12 @@ try {
     });
     [p] = take().map(view);
     check("★ blocks：header 当标题，字段并成「环境：prod」，按钮链接，<!here> → 时效性",
-      p?.title === "发布 v2.4.1 完成" && p?.body === "@所有人 **api-gateway** 已发布到 prod\n环境：prod\n耗时：4 分钟\n发布人 张三" && p?.payload.url === "https://deploy.example.com/r/991" && p?.level === "time-sensitive",
+      p?.title === "发布 v2.4.1 完成" && p?.body === "@所有人 api-gateway 已发布到 prod\n环境：prod\n耗时：4 分钟\n发布人 张三" && p?.payload.markdown?.includes("**api-gateway**") && p?.payload.url === "https://deploy.example.com/r/991" && p?.level === "time-sensitive",
       show(p ?? {}));
 
     r = await send("POST", `/services/T0000/B0000/${a.key}`, { form: { payload: JSON.stringify({ text: "夜间任务完成：同步 1,204 条记录\n耗时 3 分 12 秒 <https://jobs.example.com/88|详情>" }) } });
     [p] = take().map(view);
-    check("★ 表单里的 payload、只有 text：第一行当标题，<url|文字> 照样转", r.text === "ok" && p?.title === "夜间任务完成：同步 1,204 条记录" && p?.body === "耗时 3 分 12 秒 [详情](https://jobs.example.com/88)", show(p ?? {}));
+    check("★ 表单里的 payload、只有 text：第一行当标题，<url|文字> 照样转", r.text === "ok" && p?.title === "夜间任务完成：同步 1,204 条记录" && p?.body === "耗时 3 分 12 秒 详情（https://jobs.example.com/88）" && p?.payload.markdown === "耗时 3 分 12 秒 [详情](https://jobs.example.com/88)", show(p ?? {}));
   }
 
   console.log("\n★ 直接推到 /{key}、地址上拼信鸽参数、失败时的回话");
@@ -365,7 +365,7 @@ try {
     let r = await send("POST", `/${b.key}.send`, { form: { title: "签到成功", desp: "## 今日签到\n- 连续 **12** 天\n- 获得 5 积分\n\n| 项目 | 状态 |\n|---|---|\n| 论坛 | ✅ |\n| 云盘 | ✅ |" } });
     let [p] = take().map(view);
     check("★ /{key}.send + title + desp：desp 按 Markdown 读，标题、列表、表格换成读得顺的样子",
-      r.json?.code === 200 && p?.title === "签到成功" && p?.body === "今日签到\n• 连续 **12** 天\n• 获得 5 积分\n\n项目 · 状态\n论坛 · ✅\n云盘 · ✅", JSON.stringify(p?.body));
+      r.json?.code === 200 && p?.title === "签到成功" && p?.body === "今日签到\n• 连续 12 天\n• 获得 5 积分\n\n项目 · 状态\n论坛 · ✅\n云盘 · ✅" && p?.payload.markdown?.startsWith("## 今日签到") && p?.payload.fmt === "md", JSON.stringify(p?.body));
 
     await send("GET", `/${b.key}?text=${encodeURIComponent("服务器重启")}&desp=${encodeURIComponent("原因：内核更新")}`);
     [p] = take().map(view);
@@ -375,13 +375,13 @@ try {
       json: { token: "0123456789abcdef0123", title: "余额提醒", content: '<p>账户余额 <b>12.30</b> 元</p><p>请及时充值：<a href="https://pay.example.com">充值</a></p>', template: "html", channel: "cp", topic: "ops" },
     });
     [p] = take().map(view);
-    check("★ template=html：转成文字，加粗、链接保留成 Markdown", p?.body === "账户余额 **12.30** 元\n\n请及时充值：[充值](https://pay.example.com)", JSON.stringify(p?.body));
+    check("★ template=html：转成文字，加粗、链接保留成 Markdown（纯文字里留着地址）", p?.body === "账户余额 12.30 元\n\n请及时充值：充值（https://pay.example.com）" && p?.payload.markdown === "账户余额 **12.30** 元\n\n请及时充值：[充值](https://pay.example.com)", JSON.stringify(p?.body));
     check("★ 别家特有的参数列进 ignored，令牌的值不进推送", JSON.stringify(r.json?.data?.ignored) === '["token","channel","topic"]' && !JSON.stringify(p?.payload).includes("0123456789abcdef0123"), r.text);
 
     r = await send("POST", `/${b.key}`, { json: { appToken: "AT_test", content: "**构建成功**\n分支 main", summary: "CI 通知", contentType: 3, uids: ["UID_test"], url: "https://ci.example.com/1" } });
     [p] = take().map(view);
     check("content + summary + contentType=3：正文、副标题、链接；appToken、uids 列进 ignored",
-      p?.subtitle === "CI 通知" && p?.body === "**构建成功**\n分支 main" && p?.payload.url === "https://ci.example.com/1" && JSON.stringify(r.json?.data?.ignored) === '["appToken","uids"]', `${show(p ?? {})} ${r.text}`);
+      p?.subtitle === "CI 通知" && p?.body === "构建成功\n分支 main" && p?.payload.markdown === "**构建成功**\n分支 main" && p?.payload.url === "https://ci.example.com/1" && JSON.stringify(r.json?.data?.ignored) === '["appToken","uids"]', `${show(p ?? {})} ${r.text}`);
 
     await send("POST", `/${b.key}`, { json: { title: "监控截图", content: "https://img.example.com/shot.png", type: "image" } });
     [p] = take().map(view);
@@ -458,7 +458,7 @@ try {
     check("★ 三条告警 → 三条通知，id 是 am-{fingerprint}", pushed.map((x) => x.collapse).join(",") === "am-b1a2c3d4e5f60718,am-c2b3d4e5f6071829,am-d3c4e5f60718293a", pushed.map((x) => x.collapse).join(","));
     check("★ critical → 时效性，warning → 普通", pushed.map((x) => x.level).join(",") === "time-sensitive,time-sensitive,active", pushed.map((x) => x.level).join(","));
     check("★ 标题「🔴 触发 · HighCPU」，副标题写机器、严重程度、本组 3 条触发", pushed[0]?.title === "🔴 触发 · HighCPU" && pushed[0]?.subtitle === "db-01:9100 · critical · 本组 3 条触发" && pushed[0]?.body === "db-01 CPU 使用率过高\n过去 5 分钟平均 CPU 使用率超过 90%", show(pushed[0] ?? {}));
-    check("★ 同一组叠在一起（thread-id 相同）", pushed.every((x) => x.thread === pushed[0]?.thread && x.thread?.startsWith("alertmanager-")), pushed.map((x) => x.thread).join(","));
+    check("★ 同一组叠在一起（thread-id 相同：「通道 id:分组」）", pushed.every((x) => x.thread === pushed[0]?.thread && /^[^:]+:alertmanager-/.test(x.thread ?? "")), pushed.map((x) => x.thread).join(","));
     check("点开：有 runbook_url 用它，没有用 generatorURL", pushed[0]?.payload.url === "https://runbook.example.com/cpu" && pushed[2]?.payload.url === "https://prom.example.com/graph?g0.expr=node_cpu");
     check("响应逐条列出 id、status、delivered", r.status === 200 && r.json?.data?.messages?.length === 3 && r.json.data.delivered === 3 && r.json.data.messages.every((m) => m.status === "firing" && m.delivered === 1), r.text);
 
@@ -516,7 +516,7 @@ try {
       { "mcp-protocol-version": "2025-06-18" },
     );
     let [p] = take().map(view);
-    check("★ tools/call notify：推到了手机上，标题、正文、链接、级别照给的", p?.title === "重构跑完了：214 个测试全过" && p?.body === "改了 **12** 个文件，等你看一眼 PR" && p?.payload.url === "https://git.example.com/pr/231" && p?.level === "time-sensitive" && p?.collapse === "agent-task-7", show(p ?? {}));
+    check("★ tools/call notify：推到了手机上，标题、正文、链接、级别照给的", p?.title === "重构跑完了：214 个测试全过" && p?.body === "改了 12 个文件，等你看一眼 PR" && p?.payload.markdown === "改了 **12** 个文件，等你看一眼 PR" && p?.payload.url === "https://git.example.com/pr/231" && p?.level === "time-sensitive" && p?.collapse === "agent-task-7", show(p ?? {}));
     check("★ 结果：文字说明 + structuredContent（id、送达几台）", r.json?.result?.isError === undefined && r.json.result.content?.[0]?.text?.includes("送达 1/1 台设备") && r.json.result.structuredContent?.id === "agent-task-7" && r.json.result.structuredContent.delivered === 1, r.text);
     r = await mcp({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "notify", arguments: { title: "PR 已合并", id: "agent-task-7", status: "resolved" } } }, { "mcp-protocol-version": "2025-06-18" });
     [p] = take().map(view);

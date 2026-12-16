@@ -25,6 +25,7 @@ Choose a starting point:
 - A scheduled job: use a [heartbeat](#heartbeat) to check that it finishes on time. See [monitor management](#watches) for pausing, maintenance windows and uptime.
 - A long-running command: use the [command wrapper](#cli) to report success or failure.
 - An AI or coding assistant: let it send through [MCP](#mcp).
+- A tool you build that users should connect in one step: use [Connect Pigeon](#connect); the user taps Allow in the app and the tool receives a push address.
 - An urgent incident: use [repeat reminders](#repeat) until someone acknowledges it. Keep an ongoing event on the Lock Screen and Dynamic Island with [Live Activities](#live).
 - Actions such as rolling back a deployment, copying a tracking number or replying from a notification: see [notification buttons](#actions) and [receipts and callbacks](#receipts).
 - A family or on-call team receiving together: use [groups](#groups).
@@ -41,18 +42,22 @@ Parameters can come from the path, query string, headers or request body (JSON o
 |---|---|
 | \`title\` | Title |
 | \`subtitle\` | Subtitle. Aliases: \`summary\`, \`short\` |
-| \`body\` | Body, displayed with Markdown formatting in the app (bold and links). Aliases: \`text\`, \`message\`, \`content\`, \`msg\`, \`desp\`, \`description\` |
-| \`markdown\` | Used as the body if \`body\` is not supplied |
+| \`body\` | Body, shown exactly as written: \`2*3*4\` and \`__init__.py\` are not treated as formatting. Use \`markdown\` for bold, lists and code blocks. Aliases: \`text\`, \`message\`, \`content\`, \`msg\`, \`desp\`, \`description\` |
+| \`markdown\` | Markdown source. The Lock Screen and Notification Center show clean plain text (links become “text (URL)”, so the address is kept); newer app versions render the formatting (headings, lists, quotes, code blocks, tables). Takes priority over \`body\`: the app shows the Markdown, and a \`body\` given alongside it is only the notification text for older app versions that can't render Markdown. The push carries \`fmt=md\`. |
 | \`level\` | \`passive\`: silent; \`active\`: normal (default); \`timeSensitive\`: time-sensitive, including alerts during Focus when permitted; \`critical\`: delivered as time-sensitive until Apple grants Critical Alerts authorization. Critical requests override channel muting only for the owner and group members who have allowed it; others receive time-sensitive notifications. See [groups](#groups). |
-| \`sound\` | Notification sound. Omit for the system default; \`none\` is silent. A recipient's channel-specific sound choice takes priority. |
-| \`url\` | Link opened when the notification is tapped |
-| \`group\` | Notification Center grouping; defaults to the channel |
+| \`sound\` | Notification sound: a [built-in sound](#sounds) name. Omit for the system default; \`none\` (or \`silence\`, \`silent\`, \`mute\`) is silent. Newer app versions also match a sound the recipient recorded or imported by the name it has in the app (case-insensitive), such as \`sound=My Alarm\` (except the names in the [sounds](#sounds) mapping table). A recipient's channel-specific sound choice takes priority. Unknown names produce a note in \`warnings\`. |
+| \`soundUrl\` | HTTPS URL of an audio clip (for example, synthesized speech for each message). Newer app versions download it and play it as this notification's sound, up to 30 seconds; if the download fails, \`sound\` is used. Silent messages do not download it. It only takes effect on the recipient's own channels; in a joined group, members don't download it and hear the sound they picked for that group. Also accepted as \`sound_url\`. See [sounds](#sounds). |
+| \`call\` | \`1\`: ring for about 30 seconds (newer app versions) to wake someone up. Silent deliveries do not ring; combined with \`repeat\`, every reminder rings this way. |
+| \`url\` | Link opened when the notification is tapped: a web page (HTTPS), or in newer app versions another app's URL such as \`shortcuts://run-shortcut?name=…\` or \`tel:\`. Joined groups ask once before opening non-web links. |
+| \`action\` | What tapping does: \`none\` only opens the app; \`alert\` opens the message and shows copy/share actions (newer app versions). If omitted, a \`url\` opens the link; otherwise the channel opens. |
+| \`group\` | Notification Center grouping: messages in the same group of the same channel stack together (same-named groups in different channels stay apart). Defaults to the channel. |
 | \`tags\` | Up to 5 tags, separated by commas or vertical bars. Recognized shortcodes such as \`warning\`, \`rotating_light\` and \`white_check_mark\` become emoji. |
-| \`image\` | Large image URL (HTTPS, up to 10 MB) |
-| \`icon\` | Thumbnail URL (HTTPS, up to 2 MB) |
+| \`image\` | Large image URL (HTTPS, up to 10 MB). Non-HTTPS URLs are dropped with a note in \`warnings\`; local-network HTTP URLs are kept for newer app versions on the same network: only private IP addresses (\`192.168.x.x\`, \`10.x.x.x\`), \`name.local\` and names without a dot (\`http://nas/…\`); names like \`.lan\` and \`.home.arpa\` don't count and are dropped (use the IP address or \`.local\`). Local-network HTTP images load only on the recipient's own channels: group members' phones don't load them, so use HTTPS in groups if members should see the image. |
+| \`icon\` | Small image URL (HTTPS, up to 2 MB). Same rules as \`image\`. In newer app versions, when a personal channel (not a group) sends an HTTPS icon, the icon appears as the sender avatar on the left of the notification, the bold line shows the channel name, and the original title and subtitle move to the first line of the body (a title identical to the channel name is not repeated); \`image\` still appears on the right. The icon is cached on the phone and the same URL is not downloaded again for 3 days, so use a new URL when you change the picture. If the recipient has turned off automatic image loading for the channel, the icon is not downloaded and there is no avatar; if it can't be downloaded within 10 seconds and isn't cached, that notification appears as usual without the icon. Groups, LAN \`http\` icons and older app versions are unchanged: the icon is a thumbnail on the right and gives way to \`image\` when both are set. |
 | \`copy\` | Text for one-tap copying. If omitted, the app can identify verification codes itself. |
-| \`autoCopy\` | \`1\`: automatically copy \`copy\` when expanding the notification or opening the app |
+| \`autoCopy\` | \`1\`: automatically copy \`copy\` when expanding the notification or opening the app; without \`copy\`, the body is copied (newer app versions). Also accepted as \`automaticallyCopy\`. Groups never change members' clipboards; members get a copy button. |
 | \`isArchive\` | \`0\`: do not save to app history |
+| \`ttl\` | Lifetime in seconds (up to 30 days). When it expires, newer app versions remove the message from history and Notification Center (favorites are kept). For 5 minutes or longer, the server also pushes an expiry retraction so the Lock Screen copy disappears; older apps show “This message has expired”. If the phone is offline, the copy Apple holds for it is not delivered after the lifetime ends either. \`0\`: do not save to history. |
 | \`id\` | Event identifier, up to 64 bytes. A new message with the same ID replaces the previous one. Also used for retraction, repeat reminders, Live Activities and receipts. |
 | \`status\` | \`firing\` / \`resolved\`: mark the same \`id\` as active or recovered; the app calculates its duration |
 | \`repeat\` | Repeat every 5–60 minutes until acknowledged, for at most one hour. See [repeat reminders](#repeat). |
@@ -62,22 +67,61 @@ Parameters can come from the path, query string, headers or request body (JSON o
 | \`delete\` | \`1\`: retract the message with the same \`id\`; \`id\` is required |
 | \`ciphertext\` \`iv\` | [End-to-end encrypted content](#e2e) |
 
-\`badge\`, \`call\`, \`volume\`, \`ttl\`, \`action\` and \`markdown\` supplied alongside \`body\` are recognized but have no effect in this version. They appear in \`data.ignored\`.
+\`badge\` (the app manages its badge from unread counts) and \`volume\` (only meaningful for true critical alerts) are recognized but have no effect in this version. They appear in \`data.ignored\`. Until Apple grants the Critical Alerts entitlement, \`level=critical\` is delivered as time-sensitive and does not ring when the phone is silenced; \`warnings\` says so.
 
 ### Request formats
 
-- Paths: \`/{key}/{body}\`, \`/{key}/{title}/{body}\` or \`/{key}/{title}/{subtitle}/{body}\`. Use these only for short text without spaces or special characters.
+- Paths: \`/{key}/{body}\`, \`/{key}/{title}/{body}\` or \`/{key}/{title}/{subtitle}/{body}\`. Use these only for short text without spaces or special characters. If the body contains an unencoded \`/\` (such as a URL), the extra segments are joined back into the body and \`warnings\` notes it, instead of silently dropping text.
 - For spaces or \`&\`, \`#\`, \`+\`, \`%\`, \`/\` or \`?\`, use \`--data-urlencode\` or JSON instead of inserting text directly into the URL.
 - A plain-text body also works: \`curl -d "Disk full"\` uses the entire text as the body.
 - JSON with a title but no recognized body field uses the remaining fields as key/value lines. With a body but no title, \`subject\` becomes the title. Unrecognized JSON falls back to [generic JSON](#adapters).
 - Recognized headers: \`Title\`, \`Priority\` (\`1\`–\`5\` or \`min\`, \`low\`, \`default\`, \`high\`, \`max\`, \`urgent\`), \`Tags\`, \`Click\` and \`Id\`. Titles may include Chinese characters.
-- Boolean parameters (\`isArchive\`, \`autoCopy\`, \`delete\`, \`live\`) accept \`true\` / \`false\` / \`yes\` / \`no\` as equivalents of \`1\` / \`0\`.
+- Boolean parameters (\`isArchive\`, \`autoCopy\`, \`call\`, \`delete\`, \`live\`) accept \`true\` / \`false\` / \`yes\` / \`no\` as equivalents of \`1\` / \`0\`.
 - To keep the key out of URL logs, send \`Authorization: Bearer {key}\` to \`https://{site}/\`. A [sender token](#tokens) can replace the key wherever a push key is accepted.
 - Batch sending: \`POST https://{site}/push\` with \`device_keys\` in JSON (up to 20 keys), plus the same parameters. Per-key results, including \`id\`, \`warnings\`, \`truncated\` and \`live\`, appear in \`data.results\`.
 
 ~~~
 curl https://{site}/{key} -H "Title: Disk alert" -H "Priority: 4" -d "3% remaining"
 curl https://{site}/ -H "Authorization: Bearer {key}" --data-urlencode "body=The key is not in the URL"
+curl https://{site}/{key} -H 'content-type: application/json' -d '{"markdown":"## Daily report\\n- **3** tasks done\\n- \`make test\` passed"}'
+curl https://{site}/{key} -d title=Code -d body=482913 -d ttl=600 -d autoCopy=1
+~~~
+`,
+  },
+  {
+    id: "sounds",
+    title: "Sounds",
+    md: `
+Set \`sound\` to one of these names (with or without \`.caf\`). A sound the recipient chose for the channel in the app takes priority. Sounds a recipient recorded or imported exist only on their phone; long-press one in the app's sound list to copy its parameter, or write the name it has in the app (case-insensitive, such as \`sound=My Alarm\`; except the names in the mapping table below).
+
+| Name | Sounds like | Length |
+|---|---|---|
+| \`alert_urgent\` | Urgent: three quick high beeps | 0.7 s |
+| \`alert_siren\` | Siren: sweeping tone, hardest to miss | 1.4 s |
+| \`alert_radar\` | Radar: low pulses, steady for on-call | 1.0 s |
+| \`chime_soft\` | Chime: one clear note for everyday alerts | 0.5 s |
+| \`chime_rise\` | Rising chime: three rising notes for done or recovered | 0.6 s |
+| \`default\` | System default | — |
+| \`none\` | Silent (\`silence\`, \`silent\` and \`mute\` also work) | — |
+
+Scripts moved over from another push tool can keep that tool's sound names: the names below (with or without \`.caf\`) always play the closest built-in sound, even if the recipient gave one of their own sounds the same name in the app.
+
+| Name sent | Plays |
+|---|---|
+| \`alarm\` \`newsflash\` \`telegraph\` \`typewriters\` | \`alert_urgent\` |
+| \`horn\` | \`alert_siren\` |
+| \`electronic\` \`multiwayinvitation\` \`noir\` \`shake\` \`suspense\` | \`alert_radar\` |
+| \`bell\` \`bloom\` \`chime\` \`descent\` \`glass\` \`gotosleep\` \`healthnotification\` \`mailsent\` \`newmail\` \`tiptoes\` \`update\` | \`chime_soft\` |
+| \`anticipate\` \`birdsong\` \`calypso\` \`choo\` \`fanfare\` \`ladder\` \`minuet\` \`paymentsuccess\` \`sherwoodforest\` \`spell\` | \`chime_rise\` |
+
+- Names outside these two tables that the recipient's phone doesn't have are still delivered, with the default sound; \`warnings\` notes it.
+- \`call=1\` rings for about 30 seconds (newer app versions extend the sound on the phone), to wake someone up. With \`repeat\`, it rings like that every few minutes until someone taps “Got it”.
+- \`soundUrl\`: an HTTPS audio URL that newer app versions download and play as this notification's sound, such as a spoken alert generated per message. CAF, M4A, MP3 and WAV up to 6 MB and 30 seconds; if it can't be downloaded within 10 seconds, \`sound\` is used. It only takes effect on the recipient's own channels (and not when image loading is off for that channel); in a joined group, members don't download it and hear the sound they picked for that group. \`call=1\` is unaffected and still rings repeatedly in groups.
+- Silent deliveries (\`passive\`, quiet hours, a recipient muting the channel) never ring, including \`call\` and \`soundUrl\`.
+- Regular app notifications can't override the silent switch. That needs Apple's Critical Alerts entitlement; until it's granted, \`level=critical\` is delivered as time-sensitive.
+
+~~~
+curl https://{site}/{key} -d title=Server-room-too-hot -d sound=alert_siren -d call=1 -d level=timeSensitive
 ~~~
 `,
   },
@@ -95,8 +139,12 @@ Responses are JSON: \`{"code": status_code, "message": "description", "data": {�
 | 404 | Unknown key; check the push URL. |
 | 410 | Retired address: the channel key was rotated or the sender token deleted (reported this way for 30 days). It can also mean no device can receive for the channel; reopen the app to register again. \`message\` identifies the cause. |
 | 413 | Request body exceeds 64 KB (1 MB for \`/hook\` and compatibility endpoints), or the payload still does not fit after text truncation. |
-| 429 | Rate limit: up to 60 messages per channel per minute, with an optional lower limit per token. Includes \`Retry-After\`. |
+| 429 | Rate limit: messages beyond 60 per channel per minute are still delivered, but silently (no sound or screen wake; \`warnings\` says so); beyond 300 the server returns 429. Sender tokens can have a lower per-minute limit. Includes \`Retry-After\`. |
 | 502 | A server or Apple delivery problem, rather than an invalid request. Try later. |
+
+Push responses carry a \`Server-Timing\` header: \`deliver\` is the milliseconds from handing the message to Apple until Apple answered, and \`total\` counts from receiving the request. \`curl -v\` shows where time went.
+
+Common \`data.warnings\`: path segments with \`/\` joined back into the body; an image URL that isn't HTTPS; a \`sound\` that isn't built in; \`level=critical\` delivered as time-sensitive for now; \`call=1\` on a silent message; \`ttl\` over 30 days; a silent delivery because the channel sent too many this minute; Markdown too long, so only the plain text was sent. They are notes only; the message is delivered.
 
 Chat-bot requests use the original service's response format; see [compatibility](#compat). MCP uses JSON-RPC; see [MCP](#mcp).
 `,
@@ -121,7 +169,7 @@ curl https://{site}/hook/st_xxxx/grafana -H 'content-type: application/json' -d 
 - **Message IDs:** token messages automatically get a prefix (\`~\` + 8 characters + \`~\`); the response returns the prefixed ID. If that exceeds 64 bytes, a digest is used. The same token can later use either its original or returned ID for replacement, retraction, \`status=resolved\` or receipts. Different sources remain separate: a token cannot modify the owner's or another token's messages or query their receipts. Main-key queries of token messages need the prefixed ID.
 - **Buttons:** tokens may include open-link, copy and address-free [buttons](#actions). Server-side request buttons (\`http\` and \`reply\` with a URL) return 400 because they carry the channel callback signature. Only the owner may choose those destinations and contents: send with the main key, or configure channel default buttons.
 - **The plaintext token is shown only at creation.** The server stores its SHA-256 hash. Delete and recreate a lost token.
-- **Web form:** \`https://{site}/s/{token}\` names the channel and accepts a title, body and alert level. Disabled/deleted tokens display their status. Encryption-only channels cannot use this plaintext form.
+- **Web form:** \`https://{site}/s/{token}\` names the channel and accepts a title, body and alert level. Disabled/deleted tokens display their status. Add \`#k={channel_encryption_key}\` to the link and the browser encrypts the message before sending, so encryption-only channels work too; without the key, such channels show instructions instead of a plaintext form (see [web send](#web)).
 
 **After using Change Push URL** ( \`POST /account/{id}/channels/{cid}/key\`), the old address immediately stops working. For 30 days it returns 410 rather than “unknown key.” The owner receives at most one silent reminder daily that an old address is still used, identifying the entry point and calling program, such as a path request from curl/8.4.0. Deleted tokens behave the same way.
 
@@ -182,6 +230,39 @@ The title becomes “Backup · Failed,” with \`host: nas\` and \`disk: /data\`
     id: "compat",
     title: "Compatibility with other services",
     md: `
+### Built-in push options in tools: key right after the hostname
+
+Many dashboards, monitors and check-in tools offer an “iOS push” option that only asks for a server address and a key, or for one full push URL. Use \`https://{site}\` as the server and your Pigeon key (or a [sender token](#tokens)) as the key; if there's only one URL field, enter the full push URL \`https://{site}/{key}\`. The request shape stays the same. Pigeon accepts all of these:
+
+| Request shape | Notes |
+|---|---|
+| \`GET /{key}/{body}\`, \`/{key}/{title}/{body}\`, \`/{key}/{title}/{subtitle}/{body}\` | Path style. If the body contains an unencoded \`/\`, the extra segments are joined back into the body. |
+| \`GET /{key}?title=…&body=…\`, \`POST /{key}\` (form or JSON) | Same [parameters](#params) |
+| \`POST /push\` with \`device_key\` or \`device_keys\` in JSON | Batch, up to 20 keys |
+| A body with \`ciphertext\` + \`iv\` | Pigeon's own encryption format (AES-256-GCM); see [end-to-end encryption](#e2e) |
+
+Where Pigeon may differ from the tool you used before:
+
+| Parameter | What Pigeon does |
+|---|---|
+| \`call=1\` | Newer app versions ring for about 30 seconds |
+| \`level=critical\` | Delivered as time-sensitive until Apple grants Critical Alerts; \`warnings\` says so |
+| \`sound\` | [Built-in sound](#sounds) names. Common sound names from other tools (\`alarm\`, \`bell\`, \`glass\`, \`minuet\`…) play the closest built-in sound; see [Sounds](#sounds) for the mapping. Other names the phone doesn't have play the default sound with a note in \`warnings\`. \`silence\`, \`silent\` and \`mute\` are silent |
+| \`soundUrl\` | Newer app versions download it as the notification sound |
+| \`ttl\` | Lifetime: removed from history when it expires; for 5 minutes or longer, the Lock Screen copy is retracted too |
+| \`action\` | \`none\` only opens the app; \`alert\` opens the message with copy and share (newer app versions) |
+| \`autoCopy\`, \`automaticallyCopy\` | Automatic copy; without \`copy\`, the body is copied |
+| \`markdown\` | Plain text on the Lock Screen, formatted in the app |
+| \`badge\`, \`volume\` | No effect; listed in \`data.ignored\` |
+| \`ciphertext\` | AES-256-GCM only (as used by Pigeon's encryption tool, command wrapper and web sender); other schemes can't be decrypted |
+
+Plain-HTTP requests always get 400 without a redirect: the push URL and content would be visible on the way. This is intentional.
+
+~~~
+curl https://{site}/{key}/Backup-complete/NAS/took-3-minutes
+curl https://{site}/push -H 'content-type: application/json' -d '{"device_key":"{key}","title":"Backup complete","body":"Took 3 minutes","sound":"chime_rise"}'
+~~~
+
 ### Chat-bot webhook URLs
 
 For dashboards, monitors, CI and scripts that only send to chat bots, replace the hostname with \`{site}\` and the key with a Pigeon key or [sender token](#tokens). Keep the body unchanged. Channel settings include Migrate from Another Tool with copyable URLs; paste an existing URL to identify its replacement.
@@ -327,7 +408,7 @@ Shorthand: \`label=target\`, separated by semicolons/newlines. Prefix the label 
 
 | Shorthand | Action |
 |---|---|
-| \`View=https://…\` | Open link |
+| \`View=https://…\` | Open link. Another app's address works too: \`shortcuts://run-shortcut?name=…\`, \`tel:10086\` |
 | \`Rollback=POST https://…\` | Server-side request; \`GET\`, \`PUT\`, \`PATCH\`, \`DELETE\` also work |
 | \`Tracking=copy:SF1234\` | Copy |
 | \`Reply=reply\` or \`Reply=reply https://…\` | Enter a reply; a supplied URL receives it |
@@ -337,11 +418,12 @@ JSON fields: \`type\` (\`open\`, \`http\`, \`copy\`, \`reply\`), \`label\` (requ
 
 - \`open\`/\`copy\` run on the phone. \`http\`/\`reply\` are forwarded by the server. The app returns signed definitions unchanged to \`POST /account/{id}/channels/{cid}/actions\` as \`{message_id, index, actions, act_sig, reply_text}\`, receiving \`{status, ok, error}\`. The server verifies the exact definitions using \`act_sig\` before requesting the destination.
 - Groups only receive messages and do not support \`reply\` buttons: a push to a group drops them and explains why in \`warnings\`.
-- Only public HTTPS domain names are accepted, excluding IPs, internal hosts, credential-bearing URLs and Pigeon itself. Timeout: 5 seconds. Redirects: up to 3, HTTPS on the same host and port only.
+- Forwarded buttons (\`http\`, \`reply\`) accept only public HTTPS domain names, excluding IPs, internal hosts, credential-bearing URLs and Pigeon itself. Timeout: 5 seconds. Redirects: up to 3, HTTPS on the same host and port only.
+- \`open\` runs on the phone: web links follow the same rules, and other apps' addresses are accepted too (\`shortcuts://\`, \`tel:\`, app deep links). \`javascript:\`, \`data:\`, \`file:\`, \`ftp:\` and credential-bearing URLs are rejected. Newer apps open them directly in your own channels and ask first in joined groups; older apps open HTTPS only.
 - Definitions count toward the 4 KB payload and can use at most about 1.5 KB. Encryption-only channels reject buttons because their labels/URLs cannot be encrypted for this feature. Supplied or new default buttons return 400; older defaults stop being sent when encryption-only is enabled. Invalid definitions return 400.
 - Forwarded requests carry \`X-Pigeon-Timestamp\`, \`X-Pigeon-Signature\` and \`X-Pigeon-Event: action\` or \`reply\`, signed using the channel callback secret and binding method, URL and event. Without an explicit \`body\`, \`POST\`/\`PUT\`/\`PATCH\` send \`{"event","channel_id","id","by","at","action","index"}\`. See [verification](#receipts).
 - Results replace the notification, such as “Rollback · 200” or a failure reason; tap again to retry. In groups, results are broadcast in place with the person's name.
-- Where slots remain, default buttons offer a 30-minute reminder and one-hour channel mute. Recipients can disable them in Settings → Notifications & Sounds.
+- Where slots remain, default buttons offer a 30-minute reminder and a one-hour channel mute (plus a one-hour group mute when the push has a \`group\`). Recipients can disable them in Settings → Notifications & Sounds. Notifications without custom buttons also offer Copy All, which that setting does not affect.
 `,
   },
   {
@@ -450,26 +532,136 @@ Owners define the message; recipients choose alert behavior in their channel set
     id: "e2e",
     title: "End-to-end encryption",
     md: `
-Encrypt the title, body, links and tags before sending. Pigeon's server and Apple handle ciphertext; the receiving app decrypts it.
+Encrypt the title, body, links, images, copy text and more before sending. Pigeon's server and Apple handle ciphertext; the receiving app decrypts it.
 
 ~~~
 curl -sO https://{site}/tools/pigeon-send.mjs
-node pigeon-send.mjs https://{site}/{key} --key {channel_encryption_key} --title "Disk full" --body "3% remaining"
+PIGEON_KEY={channel_encryption_key} node pigeon-send.mjs https://{site}/{key} --title "Disk full" --body "3% remaining" --copy "df -h"
 ~~~
 
-- The tool is byte-for-byte identical to \`tools/pigeon-send.mjs\` in the repository and uses only built-in Node modules. Copy the channel encryption key from its encryption settings, or use \`PIGEON_KEY\` in the environment. The URL key can be a [sender token](#tokens).
-- Format: AES-256-GCM with a random 12-byte nonce. \`ciphertext\` = base64(ciphertext ‖ 16-byte authentication tag); \`iv\` = base64(nonce). Plaintext is JSON: \`{title, subtitle, body, url, tags}\`.
-- \`level\`, \`id\`, \`status\`, \`group\`, \`sound\`, \`repeat\`, \`isArchive\`, \`delete\` and \`live\` remain unencrypted for delivery. Button definitions and callback URLs cannot be encrypted because the server uses them to make requests.
-- Encryption-only channels return 400 for missing ciphertext, plaintext content outside the ciphertext, or buttons. Third-party webhooks, chat-bot formats, MCP and web forms send plaintext and cannot use such channels.
+- The tool is byte-for-byte identical to \`tools/pigeon-send.mjs\` in the repository and uses only built-in Node modules. Copy the channel encryption key from its encryption settings into \`PIGEON_KEY\` (kept out of shell history), or pass \`--key\`. The URL key can be a [sender token](#tokens).
+- Machines without Node (routers, NAS, cron jobs): the [command wrapper](#cli) \`pigeon.sh\` encrypts automatically when \`PIGEON_E2E_KEY\` is set (using node, or python3 if node is missing). People who don't code: add the key to a [web send](#web) link and the browser encrypts.
+- Format: AES-256-GCM with a random 12-byte nonce. \`ciphertext\` = base64(ciphertext ‖ 16-byte authentication tag); \`iv\` = base64(nonce). Plaintext is a JSON object with any of: \`title\`, \`subtitle\`, \`body\`, \`markdown\`, \`url\`, \`tags\`, \`copy\`, \`autoCopy\`, \`image\`, \`icon\`, \`sound_url\`, \`group\`, \`sound\`. Older app versions read only the first three plus \`url\` and \`tags\`; when sending only \`markdown\`, include a \`body\` too so older apps have text to show.
+- \`level\`, \`id\`, \`status\`, \`group\`, \`sound\`, \`call\`, \`repeat\`, \`isArchive\`, \`ttl\`, \`action\`, \`delete\` and \`live\` stay outside the ciphertext for delivery (\`group\` and \`sound\` may also go inside; newer apps honor them, but then the server can't tell whether to play a sound or how to group). Button definitions and callback URLs cannot be encrypted because the server uses them to make requests.
+- Encryption-only channels return 400 for missing ciphertext, for plaintext titles, bodies, links, copy text or sound URLs outside the ciphertext, or for buttons. Plaintext image and icon URLs are accepted with a note in \`warnings\`. Third-party webhooks, chat-bot formats and MCP send plaintext and cannot use such channels.
+- If a key leaks (for example, a sample command ends up in a public log), tap **Change encryption key** in the channel's encryption settings in the app, then give your senders the new key. For 7 days, messages sent with the old key still open and are marked "old key" in history so you can spot senders you missed; after that they no longer decrypt. For groups, current members' devices switch to the new key automatically and existing invite links are revoked.
+
+### Writing your own sender
+
+Any language works with the format above. Each example reads the channel encryption key from the \`PIGEON_KEY\` environment variable, so the key never appears on the command line. Replace the push URL with your own.
+
+Python (\`pip install cryptography requests\`):
+
+~~~
+import base64, json, os, requests
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+k = os.environ["PIGEON_KEY"].replace("-", "+").replace("_", "/")
+key = base64.b64decode(k + "=" * (-len(k) % 4))
+nonce = os.urandom(12)
+plain = json.dumps({"title": "Disk full", "body": "3% remaining"}).encode()
+sealed = AESGCM(key).encrypt(nonce, plain, None)
+requests.post("https://{site}/{key}", json={
+    "ciphertext": base64.b64encode(sealed).decode(),
+    "iv": base64.b64encode(nonce).decode(),
+    "level": "timeSensitive",
+})
+~~~
+
+Go (standard library only):
+
+~~~
+package main
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"os"
+	"strings"
+)
+
+func main() {
+	k := strings.TrimRight(strings.NewReplacer("-", "+", "_", "/").Replace(os.Getenv("PIGEON_KEY")), "=")
+	key, _ := base64.RawStdEncoding.DecodeString(k)
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, 12)
+	rand.Read(nonce)
+	plain, _ := json.Marshal(map[string]string{"title": "Disk full", "body": "3% remaining"})
+	body, _ := json.Marshal(map[string]string{
+		"ciphertext": base64.StdEncoding.EncodeToString(gcm.Seal(nil, nonce, plain, nil)),
+		"iv":         base64.StdEncoding.EncodeToString(nonce),
+	})
+	http.Post("https://{site}/{key}", "application/json", bytes.NewReader(body))
+}
+~~~
+
+PHP (built-in openssl extension):
+
+~~~
+$k = strtr(getenv('PIGEON_KEY'), '-_', '+/');
+$key = base64_decode($k . str_repeat('=', (4 - strlen($k) % 4) % 4));
+$nonce = random_bytes(12);
+$plain = json_encode(['title' => 'Disk full', 'body' => '3% remaining']);
+$sealed = openssl_encrypt($plain, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $nonce, $tag);
+$ch = curl_init('https://{site}/{key}');
+curl_setopt($ch, CURLOPT_HTTPHEADER, ['content-type: application/json']);
+curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode(['ciphertext' => base64_encode($sealed . $tag), 'iv' => base64_encode($nonce)]));
+curl_exec($ch);
+~~~
+
+A fixed test vector: key \`AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\`, nonce \`oKGio6Slpqeoqaqr\` (bytes a0 through ab), plaintext \`{"title":"磁盘满了","body":"剩余 3%","tags":"warning"}\`. The resulting \`ciphertext\` must be exactly \`nToIRDGnZ51YR2Bwhp1bRpYX+PQoMWBAvmxJ4gaJTyM3/+4bErtzDnq+KOp9G+SKZSFkPwOidBcvOSkjWGWxUVsob+zLHnLJsROK3A==\`. If your code produces the same value, the app can decrypt it.
 `,
   },
   {
     id: "web",
     title: "Send from a browser",
     md: `
-Share \`https://{site}/send#{key}\` to let someone fill a browser form without coding. The key follows \`#\`, so it is not included when the browser fetches the page. Messages sent by the form are not end-to-end encrypted.
+Share \`https://{site}/send#{key}\` to let someone fill a browser form without coding. The key follows \`#\`, so it is not included when the browser fetches the page.
 
 Prefer a [sender-token](#tokens) form, \`https://{site}/s/{token}\`, for separate permissions. It names the receiving channel and accepts only title, body and alert level. Disable it independently or cap its level without sharing the main push address.
+
+- **Encrypted sending**: append the channel encryption key — \`https://{site}/send#{key}&k={channel_encryption_key}\` or \`https://{site}/s/{token}#k={channel_encryption_key}\`. The browser encrypts the title and message with AES-256-GCM (the same format as the encryption tool) before sending; the key is after the \`#\` and never reaches the server. Encryption-only channels can then be used from the web; their token pages show instructions instead of a plaintext form when the link has no key.
+- Without a key, messages sent from the page are plaintext: they pass through the server to Apple. If the channel uses repeat reminders, the message is held until they stop (about 70 minutes at most); if it goes to a personal channel whose receiving device has [Offline Catch-Up](#missed) on, a copy is held for that device until it reports receiving it (72 hours at most).
+- The page appears in English or Chinese following the browser's language.
+`,
+  },
+  {
+    id: "connect",
+    title: "Connect Pigeon: let a tool ask for an address",
+    md: `
+A tool that wants to notify its users (a NAS dashboard, home automation, your own app) doesn't have to make them copy and paste an address. Give them a link; they tap Allow in Pigeon, and the tool receives a push address.
+
+~~~
+pigeon://connect?name=Home%20NAS&state=random-string&callback=https://nas.example.com/pigeon/done
+https://{site}/connect?name=Home%20NAS&state=random-string&callback=https://nas.example.com/pigeon/done
+~~~
+
+| Parameter | Meaning |
+|---|---|
+| \`name\` | The tool's name, up to 20 characters. Shown on the confirmation screen and used for the new channel and send token. Defaults to the \`callback\` host |
+| \`state\` | A random string up to 512 characters, returned unchanged so you can match the response to your request |
+| \`callback\` | Opened after the user allows or denies: an \`https://\` URL or your own app's scheme (such as \`homelab://pigeon\`). \`http:\`, \`tel:\`, \`sms:\`, \`mailto:\`, \`javascript:\` and similar are refused |
+| \`icon\` | The tool's icon (https). Not loaded for now: the phone makes no request for an unconfirmed link |
+
+- The user can create a channel named after the tool or pick one of their own. Groups can't be targets (groups only receive), and neither can encryption-only or suspended channels.
+- On approval the app opens \`callback?push_url=…&server=…&key=…&state=…\`. \`push_url\` is the push address of a [send token](#tokens) named after the tool; POST to it to send. \`key\` is the token itself and \`server\` the server's base address, for tools that only take a server and a key. Existing parameters in \`callback\` are kept.
+- On refusal it opens \`callback?error=denied&state=…\`.
+- Only a send token is handed over: it can send notifications to that one channel, notifications show “From: {tool name}”, and the user can turn it off or delete it under Send Tokens in channel settings. The account, the channel's own key and encryption keys are never shared.
+- The https form opens the app directly on an iPhone with Pigeon installed. Without the app, or on a computer, it shows a short page with “Open in Pigeon” and a download link. That page sets no cookies, isn't cached, and only passes the link's parameters on to the app.
+
+### Shortcuts
+
+Pigeon adds these actions to Shortcuts, so automations can get an address or send a notification without opening the app:
+
+- **Send Notification with Pigeon**: expand it for link, sound, ring continuously, image URL, group, copy text, message id and repeat interval. It returns the message id, which later actions can use to update or retract the same message.
+- **Get Pigeon Push Address**: a channel's push address, just the key, or the web send link. Works offline from this device.
+- **Create Pigeon Channel**: returns the new channel's push address.
 `,
   },
   {
@@ -523,8 +715,9 @@ pigeon run --id nightly -- ./backup.sh
 
 - \`pigeon run\` displays command output normally, then reports success/failure with exit code, duration, hostname and the last 5 lines. Failures are time-sensitive. It returns the original exit code, preserving script/cron behavior.
 - With \`--id\`, failure sends \`status=firing\` and success \`status=resolved\`, stopping [reminders](#repeat) from a previous failure. \`--quiet\` makes success silent while failure still alerts.
-- Other options: \`--level\`, \`--url\`, \`--group\`, \`--repeat\`, \`--status\`, \`--title\`.
+- Other options: \`--level\`, \`--url\`, \`--group\`, \`--sound\` (see [sounds](#sounds)), \`--repeat\`, \`--status\`, \`--title\`, \`--encrypt\`.
 - The key comes from \`PIGEON_KEY\`, then \`~/.config/pigeon/key\`. Either can hold a key, [sender token](#tokens) or full push URL. It is passed to curl on standard input, not in command-line arguments.
+- **End-to-end encryption**: put the channel encryption key in \`PIGEON_E2E_KEY\` or \`~/.config/pigeon/e2e-key\`, and the title, body and link are encrypted on this machine before sending. It uses node, or python3 with \`cryptography\` if node is missing; with neither, it stops with an error instead of quietly sending plaintext. \`--encrypt\` makes encryption mandatory: no key is an error too. Very long bodies are shortened first so the ciphertext fits in one push.
 - The downloaded file is byte-for-byte identical to repository \`tools/pigeon.sh\`. [Read it](/tools/pigeon.sh) before downloading.
 `,
   },
@@ -561,6 +754,27 @@ After a message is read on one device, others mark it read and remove the corres
 `,
   },
   {
+    id: "missed",
+    title: "Offline catch-up",
+    md: `
+While a phone is switched off, has no signal or is in Airplane Mode, Apple keeps only the latest notification for each device and drops the earlier ones. For devices with Offline Catch-Up enabled (Settings → Privacy & Security in the app, on by default), the server keeps a copy of every message that a **personal channel** pushes to that device. When the app returns to the foreground it fetches what it missed, adds it to history and labels it as caught up. Senders do not need to change anything.
+
+- Personal channels only: groups you join and groups you create are never stored. Messages the sender chose not to archive (\`isArchive=0\`, \`ttl\` ≤ 0), notification checkups and repeated-reminder resends are not stored.
+- The stored copy is exactly the notification content sent to that device; end-to-end encrypted messages are stored as ciphertext only. Each device holds at most 200 messages, oldest dropped first. Copies are deleted after 72 hours, or at the message's own \`ttl\` expiry if sooner.
+- A newer version with the same \`id\` replaces the older one. A retraction (\`delete=1\`) replaces the copy with a content-free retraction marker, so messages retracted while the device was offline are also removed from its history.
+- Copies are deleted once received: the notification extension reports received IDs in batches, and the app reports them when it returns to the foreground. Older app versions never enable the feature, so nothing is stored for them.
+
+The app calls these endpoints itself; senders do not need them. They are listed so you can verify what the server stores. All require \`Authorization: Bearer {account_secret}\`; \`{push_token}\` may be the full token or a prefix of at least 12 characters:
+
+| Request | Meaning |
+|---|---|
+| \`PUT /account/{id}/devices/{push_token}/missed\` | Enables it. Returns \`{"missed": true, "keep_hours": 72, "max_messages": 200}\`. The account device view gains \`"missed": true\`. |
+| \`DELETE /account/{id}/devices/{push_token}/missed\` | Disables it and deletes stored copies immediately (\`deleted\` is the count). |
+| \`GET /account/{id}/devices/{push_token}/missed?since={ms}\` | Messages sent after \`since\`, oldest first, up to 200 per call: \`{"missed", "messages": [{"at", "payload"}], "more", "now"}\`. \`payload\` is identical to what the device was sent; a retraction marker's \`payload\` has \`delete: "1"\`. |
+| \`POST /account/{id}/devices/{push_token}/received\` | \`{"messages": [{"channel_id", "id", "sent_at"}]}\`, up to 500 per call. Deletes those copies (only versions sent no later than \`sent_at\`) and returns \`{"removed"}\`. |
+`,
+  },
+  {
     id: "backup",
     title: "Backup and restore for operators",
     md: `
@@ -573,7 +787,7 @@ npm run backup -- --restore <backup_file>
 npm run backup -- --restore <backup_file> --apply
 ~~~
 
-- **Export:** gzipped JSON under \`~/pigeon-backups/\` by default, mode 600, with a SHA-256 checksum. As sensitive as production data; the script refuses repository destinations. \`--prefix\` exports selected prefixes.
+- **Export:** gzipped JSON under \`~/pigeon-backups/\` by default, mode 600, with a SHA-256 checksum. As sensitive as production data; the script refuses repository destinations. \`--prefix\` exports selected prefixes. Messages held by [offline catch-up](#missed) (\`miss:\`) are skipped unless you pass \`--prefix miss:\`.
 - **Verify:** \`--verify\` checks version, count, checksum and record shapes; a one-byte change is detected.
 - **Restore:** \`--restore\` defaults to a dry run showing creates, overwrites and expired skips. Only \`--apply\` writes; restore never deletes existing records.
 - All operations accept \`--local\` for \`wrangler dev\` KV or \`--persist-to <directory>\` for another local store, allowing rehearsals without production access.
@@ -603,7 +817,7 @@ No. HTTP push requests return 400 because the address and content could be expos
 
 ### What does the server store?
 
-Bodies are not normally persisted. Exceptions: temporary storage during repeat reminders, content voluntarily attached to reports, and button labels/replies in 7-day action receipts. See the [privacy policy](/privacy) for the full inventory. The server is [open source](https://github.com/nibedge/pigeon-server), and \`/info\` identifies its deployed commit.
+Bodies are not normally persisted. There are four exceptions: temporary storage during repeat reminders (about 70 minutes at most), messages from personal channels held for devices with [Offline Catch-Up](#missed) on until they report receiving them (72 hours at most), content voluntarily attached to reports, and button labels/replies in 7-day action receipts. See the [privacy policy](/privacy) for the full inventory. The server is [open source](https://github.com/nibedge/pigeon-server), and \`/info\` identifies its deployed commit.
 
 ### Can I host the server myself?
 
@@ -654,7 +868,7 @@ ${pageMeta(host, "/docs", "Pigeon Documentation", "Push parameters, sender token
 <body>
 <div class="wrap">
 <h1>Documentation</h1>
-<p class="meta">Pigeon · Feature reference updated ${DOCS_UPDATED} · English edition November 10, 2026</p>
+<p class="meta">Pigeon · Feature reference updated ${DOCS_UPDATED} · English edition December 1, 2026</p>
 <ul class="toc">
 ${toc}
 </ul>

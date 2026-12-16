@@ -82,7 +82,8 @@ console.log("\n★ 长正文：截短后照常投递，响应带 truncated");
   check("★ 响应带 truncated: true", data.truncated === true, JSON.stringify(data));
   check("★ warnings 用中文说了截掉的是正文", Array.isArray(data.warnings) && data.warnings.some((w) => w.includes("正文")), JSON.stringify(data.warnings));
   check("★ 顶层带这次的消息 id（没给就由服务端生成）", typeof data.id === "string" && data.id.length > 0, JSON.stringify(data));
-  check("★ ignored 列出这一版不生效的参数", JSON.stringify(data.ignored) === JSON.stringify(["badge", "call"]), JSON.stringify(data.ignored));
+  check("★ ignored 列出这一版不生效的参数（call 现在生效了，不再列）", JSON.stringify(data.ignored) === JSON.stringify(["badge"]), JSON.stringify(data.ignored));
+  check("call=1 怎么处理的写在 warnings 里", Array.isArray(data.warnings) && data.warnings.some((w) => w.includes("call=1")), JSON.stringify(data.warnings));
 }
 
 console.log("\n★ 投递失败的说法（本地签不出 APNs token）");
@@ -193,17 +194,21 @@ console.log("\n★ /push 批量");
   check("★ 没有内容 → 逐个 key 报「没有内容可推」，不再推出 Empty Message", empty.status === 400 && (empty.json?.message ?? "").includes("没有内容可推"), JSON.stringify(empty.json));
 }
 
-console.log("\n★ 限流：同一通道每分钟 60 条，第 61 条 429");
+console.log("\n★ 限流：同一通道每分钟 60 条照常，61–300 条静默送达，第 301 条 429");
 {
   const rl = await send("POST", `/account/${account.account_id}/channels`, { secret: account.secret, json: { name: "限流" } });
   const rlKey = rl.json?.data?.channel?.key;
-  const statuses = [];
-  for (let i = 0; i < 61; i++) statuses.push((await send("GET", `/${rlKey}/n${i}`)).status);
-  check("前 60 条照常受理（本地投递失败 502，没被限流）", statuses.slice(0, 60).every((s) => s !== 429), JSON.stringify(statuses));
-  const last = await fetch(`${BASE}/${rlKey}/n61`);
+  const results = [];
+  for (let i = 0; i < 300; i++) {
+    const r = await send("GET", `/${rlKey}/n${i}`);
+    results.push({ status: r.status, quiet: (r.json?.data?.warnings ?? []).some((w) => w.includes("推得太多")) });
+  }
+  check("前 60 条照常受理（本地投递失败 502，没被限流、也没被压成静默）", results.slice(0, 60).every((r) => r.status !== 429 && !r.quiet), JSON.stringify(results.slice(0, 60).map((r) => r.status)));
+  check("★ 第 61–300 条照样受理，只是静默送达，warnings 写明（原先第 61 条起就 429，消息丢了）", results.slice(60).every((r) => r.status !== 429 && r.quiet), JSON.stringify(results.slice(60, 70)));
+  const last = await fetch(`${BASE}/${rlKey}/n301`);
   const body = await last.json().catch(() => null);
-  check("★ 第 61 条起 → 429", statuses[60] === 429 && last.status === 429, `${statuses[60]} ${last.status}`);
-  check("★ 带 Retry-After: 60 和中文原因", last.headers.get("retry-after") === "60" && body?.retry_after === 60 && (body?.error ?? "").includes("推送太频繁"), JSON.stringify(body));
+  check("★ 第 301 条起 → 429", last.status === 429, `${last.status}`);
+  check("★ 带 Retry-After: 60 和中文原因", last.headers.get("retry-after") === "60" && body?.retry_after === 60 && (body?.error ?? "").includes("推送太频繁") && (body?.error ?? "").includes("300"), JSON.stringify(body));
   const hook = await send("POST", `/hook/${rlKey}/uptimekuma`, { json: { heartbeat: { status: 0, msg: "x" }, monitor: { name: "m" } } });
   check("/hook 共用这份额度", hook.status === 429, String(hook.status));
   const other = await send("GET", `/${key}/${encodeURIComponent("别的通道")}`);

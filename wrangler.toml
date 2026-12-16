@@ -47,6 +47,15 @@ type = "ratelimit"
 namespace_id = "1001"
 simple = { limit = 60, period = 60 }
 
+# 推送的硬上限：超过 RL_PUSH 的 60 条之后，这一分钟再放行 240 条（合计 300），多出来的静默送达，再多才回 429
+# （见 src/push.ts pushGate）。只在超过软上限之后才数。没有这个绑定的部署照旧：超过 60 条直接 429。
+# 加了它要重新部署才生效
+[[unsafe.bindings]]
+name = "RL_PUSH_HARD"
+type = "ratelimit"
+namespace_id = "1004"
+simple = { limit = 240, period = 60 }
+
 [[unsafe.bindings]]
 name = "RL_IP"
 type = "ratelimit"

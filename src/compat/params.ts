@@ -1,5 +1,5 @@
 import { fieldLines } from "./generic";
-import { flattenMarkdown, htmlToText, httpUrl, looksLikeHtml } from "./text";
+import { htmlToText, httpUrl, looksLikeHtml } from "./text";
 
 /**
  * 国内常见推送服务的参数写法。大量签到脚本、面板、RSS 工具内置了这些写法：认得它们，
@@ -10,6 +10,9 @@ import { flattenMarkdown, htmlToText, httpUrl, looksLikeHtml } from "./text";
  *   content + summary      正文 + 摘要（摘要当副标题）
  *   template / contentType / type   正文是什么格式：html、json、markdown、txt、image
  *   desp                   没写格式时按 Markdown：那一家把 desp 当 Markdown 渲染，脚本里常写「## 标题」「- 列表」、表格
+ *
+ * 按 Markdown 读的正文（desp、markdown 格式、HTML 转出来的）改名成 markdown 参数交出去：锁屏上是去掉记号的纯文字，
+ * 原文另放、新版 App 按原文渲染（见 push.ts promoteMarkdown）。
  *
  * 各家特有、信鸽用不上的参数（渠道、群组编号、回调地址、对方的令牌……）列进响应的 ignored，
  * 免得发送方以为设上了；它们的值一概不进推送 —— 令牌推出去就收不回来。
@@ -112,7 +115,8 @@ export function serviceParams(source: Iterable<[string, unknown]>): ServiceParam
   if (!format && name.toLowerCase() === "desp") format = "markdown";
   switch (format) {
     case "html":
-      entries[bodyAt] = [name, htmlToText(bodyValue)];
+      // 转出来的是带加粗、链接的 Markdown（见 htmlToText）
+      entries[bodyAt] = ["markdown", htmlToText(bodyValue)];
       break;
     case "json": {
       // 正文是一段 JSON：排成「键：值」，别把一坨 JSON 原样推出去
@@ -135,9 +139,8 @@ export function serviceParams(source: Iterable<[string, unknown]>): ServiceParam
       break;
     }
     case "markdown":
-      // App 的正文只认行内 Markdown（加粗、链接）：「## 标题」「- 列表」「| 表格 |」原样显示只是一堆符号，
-      // 换成读得顺的样子（见 flattenMarkdown）
-      entries[bodyAt] = [name, flattenMarkdown(bodyValue)];
+      // 「## 标题」「- 列表」「| 表格 |」原样显示只是一堆符号：交给 markdown 参数，锁屏上是读得顺的纯文字
+      entries[bodyAt] = ["markdown", bodyValue];
       break;
     default:
       // 纯文字、没写格式：不动

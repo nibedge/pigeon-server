@@ -2,7 +2,7 @@ import { genericMessage } from "./generic";
 import {
   arr,
   clipText,
-  flattenMarkdown,
+  markdownPlain,
   fromAngleMarkup,
   fromAtTags,
   fromEmbedMarkup,
@@ -89,7 +89,10 @@ function placeholder(kind: string): RobotMessage {
   };
 }
 
-/** Markdown 正文：body 放去掉块级标记的，markdown 放原文（和 body 不一样时才放） */
+/**
+ * Markdown 正文：body 放去掉全部记号的纯文字（锁屏上读的），markdown 放原文（和纯文字不一样时才放，
+ * 推出去带 fmt=md，新版 App 按原文渲染；见 push.ts promoteMarkdown）
+ */
 function markdownBody(md: string | undefined, title?: string): { body?: string; markdown?: string } {
   if (!md) return {};
   let source = tidy(md);
@@ -98,7 +101,7 @@ function markdownBody(md: string | undefined, title?: string): { body?: string; 
     const [first = "", ...rest] = source.split("\n");
     if (plainTitle(first) === plainTitle(title)) source = tidy(rest.join("\n"));
   }
-  const body = flattenMarkdown(source);
+  const body = markdownPlain(source);
   return { body: body || undefined, markdown: body && body !== source ? source : undefined };
 }
 
@@ -131,7 +134,8 @@ function msgtypeMessage(p: Record<string, unknown>): RobotMessage {
       ? undefined
       : markAll({
           all: /<@all>/i.test(raw),
-          text: raw.replace(/<@all>/gi, "@所有人").replace(/<@([^>\s]+)>/g, "@$1"),
+          // [^<>\s]：一长串不闭合的「<@」不会每个都扫到结尾
+          text: raw.replace(/<@all>/gi, "@所有人").replace(/<@([^<>\s]+)>/g, "@$1"),
         });
 
   let out: RobotMessage = empty();
@@ -477,7 +481,7 @@ function embedsMessage(p: Record<string, unknown>): RobotMessage {
 function fieldLink(fields: [string | undefined, unknown][]): string | undefined {
   for (const [name, value] of fields) {
     if (name && /(url|link|链接|地址|网址)/i.test(name)) {
-      const link = unwrapLink(typeof value === "string" ? value.trim().replace(/^<(.+)>$/, "$1").replace(/\|.*$/, "") : value);
+      const link = unwrapLink(typeof value === "string" ? value.trim().replace(/^<(.+)>$/, "$1").replace(/\|[\s\S]*$/, "") : value);
       if (link) return link;
     }
   }

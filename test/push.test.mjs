@@ -5,7 +5,7 @@
  * 通知就不出声；key 混进 payload，就等于把推送凭据发给了群里每个人。
  * 推送本身照样「成功」，所以只能在这里逐项钉死。
  */
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createDecipheriv, createHash, generateKeyPairSync } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
@@ -18,7 +18,29 @@ import {
   BATCH_BUDGET,
   batchCost,
   buildPayload,
+  BUILTIN_SOUNDS,
+  builtinForAlias,
+  CALL_NOTE,
+  CALL_SILENT,
+  cancelExpiry,
   cancelRepeat,
+  CRITICAL_PENDING,
+  EXPIRED_TITLE,
+  EXPIRY_FULL,
+  GROUP_AUTOCOPY,
+  GROUP_SOUND_URL,
+  isLocalHost,
+  isSilentSound,
+  MARKDOWN_DROPPED,
+  MAX_EXPIRIES_PER_CHANNEL,
+  PATH_REJOINED,
+  pathFields,
+  pushGate,
+  rawPathText,
+  shapeParams,
+  THROTTLED_QUIET,
+  TTL_MAX_SECONDS,
+  unknownSound,
   categoryFor,
   collectParams,
   collectRequest,
@@ -94,9 +116,12 @@ const withOrigin = buildPayload({ body: "b" }, "c", { id: "chanid", name: "生�
 check("带上通道 id 和名称", withOrigin.channel_id === "chanid" && withOrigin.channel_name === "生产告警");
 check("没指定 group 时按通道归组", withOrigin.aps["thread-id"] === "chanid");
 check(
-  "指定了 group 就用 group",
-  buildPayload({ body: "b", group: "g" }, "c", { id: "chanid", name: "n" }).aps["thread-id"] === "g",
+  "★ 指定了 group 就按「通道 id:分组」归组：两个通道里同名的分组不叠在一起",
+  buildPayload({ body: "b", group: "g" }, "c", { id: "chanid", name: "n" }).aps["thread-id"] === "chanid:g" &&
+    buildPayload({ body: "b", group: "g" }, "c", { id: "other", name: "n" }).aps["thread-id"] === "other:g",
 );
+check("顶层的 group 原样不变（App 的历史、筛选看它）", buildPayload({ body: "b", group: "g" }, "c", { id: "chanid", name: "n" }).group === "g");
+check("没有通道身份时只用 group", buildPayload({ body: "b", group: "g" }, "c").aps["thread-id"] === "g");
 check("★ payload 里没有 key 字段", !JSON.stringify(withOrigin).includes('"key"'));
 
 console.log("\n只有群组的通知带「我来处理」");
@@ -134,6 +159,8 @@ check("★ 带 delete、要撤回的 id、通道", del.delete === "1" && del.id 
 check("★ 发送方给的标题、正文、链接、密文、标签一概不带", !JSON.stringify(del).includes("482910") && !JSON.stringify(del).includes("别外传") &&
   del.url === undefined && del.ciphertext === undefined && del.tags === undefined);
 check("按通道归组，和原消息在一起", del.aps["thread-id"] === "chanid" && del.aps.category === "c");
+check("带分组的撤回和原消息归在同一组", buildPayload({ id: "m1", delete: "1", group: "nas" }, "c", { id: "chanid", name: "n" }).aps["thread-id"] === "chanid:nas");
+check("撤回的标题带本地化的键（旧版 App 显示键本身，就是原来的中文）", del.aps.alert["title-loc-key"] === "此消息已撤回" && del.reason === undefined);
 
 console.log("\n标签与状态");
 check("标签去空白后带上", buildPayload({ body: "b", tags: "warning, prod" }, "c").tags === "warning,prod");
@@ -744,10 +771,11 @@ console.log("\n★ 认领广播也带自己的 sent_at");
 
 console.log("\n★ 不生效的参数");
 {
-  check("列出认得但不生效的参数", ignoredParams({ body: "b", badge: "3", call: "1", volume: "5", ttl: "60", action: "none" }).join() === "badge,call,volume,ttl,action");
-  check("生效的参数不列", ignoredParams({ body: "b", level: "active", sound: "x", url: "https://a" }).length === 0);
-  check("和通道默认值一样的不算这次请求带的", ignoredParams({ body: "b", call: "1" }, { call: "1" }).length === 0);
-  check("覆盖了默认值的照样列出", ignoredParams({ body: "b", call: "0" }, { call: "1" }).join() === "call");
+  check("列出认得但不生效的参数", ignoredParams({ body: "b", badge: "3", call: "1", volume: "5", ttl: "60", action: "none" }).join() === "badge,volume");
+  check("★ call、ttl、action、markdown 现在生效了，不再列", ignoredParams({ body: "b", call: "1", ttl: "60", action: "none", markdown: "**m**" }).length === 0);
+  check("生效的参数不列", ignoredParams({ body: "b", level: "active", sound: "x", url: "https://a", soundUrl: "https://a/x.caf" }).length === 0);
+  check("和通道默认值一样的不算这次请求带的", ignoredParams({ body: "b", badge: "1" }, { badge: "1" }).length === 0);
+  check("覆盖了默认值的照样列出", ignoredParams({ body: "b", badge: "0" }, { badge: "1" }).join() === "badge");
 }
 
 console.log("\n★ 请求体上限");
@@ -890,14 +918,27 @@ console.log("\n★ 通用请求头：Title、Priority、Tags、Click、Id");
   check("请求体里的字段压过请求头", r2.params.title === "from-body");
 }
 
-console.log("\n★ 只给 markdown：当正文");
+console.log("\n★ markdown：正文是去掉记号的纯文字，原文另放");
 {
   const lone = await collectFrom("", jsonBody({ markdown: "**磁盘满了**" }));
-  check("★ 只给 markdown：它就是正文（原先被当成没有内容拒掉）", lone.params.body === "**磁盘满了**" && lone.params.markdown === undefined);
+  check("★ 只给 markdown：正文是纯文字（锁屏上不露出 **），原文留在 markdown", lone.params.body === "磁盘满了" && lone.params.markdown === "**磁盘满了**", JSON.stringify(lone.params));
   check("这时 ignored 不列 markdown", !ignoredParams(lone.own).includes("markdown"));
   const both = await collectFrom("", jsonBody({ body: "正文", markdown: "**另一份**" }));
-  check("和 body 一起给：body 为准，markdown 列进 ignored（App 不显示它）", both.params.body === "正文" && ignoredParams(both.own).includes("markdown"));
+  check("★ 和 body 一起给：App 里显示 markdown，body 留作锁屏上的通知文字（旧版 App 只认它），也不列进 ignored", both.params.body === "正文" && both.params.markdown === "**另一份**" && !ignoredParams(both.own).includes("markdown"), JSON.stringify(both.params));
+  const bothPayload = buildPayload(both.params, "c");
+  check("★ 和 body 一起给：payload 里 aps 是发送方的 body，顶层 markdown 是原文、带 fmt=md", bothPayload.aps.alert.body === "正文" && bothPayload.markdown === "**另一份**" && bothPayload.fmt === "md", JSON.stringify(bothPayload));
+  check("body 就是同一段 markdown 原文（MCP、加密工具会这样抄）：通知文字照样去掉记号", paramsFromJson({ body: "**同一段**", markdown: "**同一段**" }).body === "同一段");
+  check("markdown 里没有记号：不另带原文，正文用它（以 markdown 为准）", paramsFromJson({ body: "正文", markdown: "纯文字" }).body === "纯文字" && paramsFromJson({ body: "正文", markdown: "纯文字" }).markdown === undefined);
   check("/push 的 JSON 同样", paramsFromJson({ device_key: "k", markdown: "m" }).body === "m");
+  check("★ 原文里没有记号：不另带一份原文（省 payload），也就不带 fmt", paramsFromJson({ markdown: "纯文字" }).markdown === undefined && paramsFromJson({ markdown: "纯文字" }).body === "纯文字");
+  const block = paramsFromJson({ markdown: "## 日报\n- [x] 部署\n- [ ] 回归\n> 注意 `a*b*c`\n[看板](https://x.example/d)" });
+  check("★ 块级、行内的记号都去掉：标题、任务列表、引用、行内代码；链接留着地址（旧版 App 只认这份纯文字）", block.body === "日报\n☑ 部署\n☐ 回归\n注意 a*b*c\n看板（https://x.example/d）", JSON.stringify(block.body));
+  check("只有一对空的代码围栏这种去完什么都不剩的：正文用原文，不当成没有内容", paramsFromJson({ markdown: "~~~\n~~~" }).body === "~~~\n~~~", JSON.stringify(paramsFromJson({ markdown: "~~~\n~~~" })));
+  const payload = buildPayload(paramsFromJson({ markdown: "**磁盘满了**" }), "c");
+  check("★ payload：aps 里是纯文字，顶层 markdown 是原文，带 fmt=md", payload.aps.alert.body === "磁盘满了" && payload.markdown === "**磁盘满了**" && payload.fmt === "md", JSON.stringify(payload));
+  const subj = await collectFrom("", jsonBody({ subject: "签到", desp: "## 今日\n- 连续 **12** 天" }));
+  check("★ {subject, desp}：desp 按 Markdown 读，subject 照样当标题", subj.params.title === "签到" && subj.params.body === "今日\n• 连续 12 天" && subj.params.markdown?.includes("**12**"), JSON.stringify(subj.params));
+  check("没有 markdown 的不带 fmt", buildPayload({ body: "2*3*4" }, "c").fmt === undefined && buildPayload({ body: "2*3*4" }, "c").aps.alert.body === "2*3*4");
 }
 
 console.log("\n★ 这次请求自己带的（own），和通道默认值分开");
@@ -909,6 +950,8 @@ console.log("\n★ 这次请求自己带的（own），和通道默认值分开"
   check("默认值里的不生效参数不算这次请求带的", !ignoredParams(r.own).includes("call"));
   const md = await collectFrom("", jsonBody({ markdown: "m" }), [], { defaults: { body: "默认正文" } });
   check("只给 markdown 时，它压过默认正文", md.params.body === "m");
+  const silent = await collectFrom("", jsonBody({ body: "b", call: "1" }), [], { defaults: { call: "1" } });
+  check("默认值里的 call 照样合进来（它现在生效了）", silent.params.call === "1");
 }
 
 console.log("\n★ /push 的参数解析和路径式同一套");
@@ -1173,6 +1216,261 @@ console.log("\n★ 重复提醒的占位：过期、结束、出错");
   check("旧记录没记创建者：照样撤得掉", (await cancelRepeat(env, "chan0001", "legacy-owner")) === true && pending("legacy-owner") === null);
 }
 
+
+// ── 这一轮新加的：路径、参数规整、Markdown、ttl、限流分档 ─────────────
+
+console.log("\n★ 路径段：正文里没编码的 / 拼回正文");
+{
+  const f = (segments) => pathFields(segments);
+  check("一段、两段、三段照旧", JSON.stringify(f(["b"]).fields) === '{"body":"b"}' && JSON.stringify(f(["t", "b"]).fields) === '{"title":"t","body":"b"}' &&
+    JSON.stringify(f(["t", "s", "b"]).fields) === '{"title":"t","subtitle":"s","body":"b"}' && !f(["t", "s", "b"]).rejoined);
+  const url = f(["构建完成 https:", "", "ci.x.com", "job", "42"]);
+  check("★ 「构建完成 https://ci.x.com/job/42」整段是正文，「//」原样保留（原先标题是「构建完成 https:」、42 丢了）",
+    url.fields.body === "构建完成 https://ci.x.com/job/42" && url.fields.title === undefined && url.rejoined, JSON.stringify(url));
+  const titled = f(["部署", "https:", "", "x.com", "a"]);
+  check("★ 网址前面有一段：它当标题", titled.fields.title === "部署" && titled.fields.body === "https://x.com/a" && titled.rejoined, JSON.stringify(titled));
+  const squashed = f(["http:", "x.com", "a"]);
+  check("★ 代理把 // 压成 / 的（/{key}/http:/x.com/a）也认得出：常见协议名", squashed.fields.body === "http:/x.com/a" && squashed.fields.title === undefined, JSON.stringify(squashed));
+  const many = f(["标题", "a", "b", "c"]);
+  check("★ 超过三段、没有网址：第一段当标题，其余拼回正文", many.fields.title === "标题" && many.fields.body === "a/b/c" && many.rejoined, JSON.stringify(many));
+  check("「Note:」这种不是网址的不误伤", JSON.stringify(f(["Note:", "text"]).fields) === '{"title":"Note:","body":"text"}');
+  check("中间的空段照旧忽略、末尾的 / 不算一段", JSON.stringify(f(["t", "", "b", ""]).fields) === '{"title":"t","body":"b"}' && !f(["t", "", "b", ""]).rejoined);
+  check("rawPathText 保留空段、各段解码", JSON.stringify(rawPathText("/key/%E6%A0%87%E9%A2%98/https://x.com/a")) === JSON.stringify(["标题", "https:", "", "x.com", "a"]));
+  check("提示是中文、说清楚怎么办", PATH_REJOINED.includes("拼回正文") && PATH_REJOINED.includes("POST"));
+}
+
+console.log("\n★ 参数规整：action、图片地址、链接铃声、ttl、call、critical、铃声名、群组的 autoCopy、局域网图片和链接铃声");
+{
+  const shape = (p, ctx = {}) => shapeParams(p, { sentAt: 1_000_000, group: false, ...ctx });
+  check("action 只认 none / alert（大小写不敏感）", shape({ action: "ALERT" }).params.action === "alert" && shape({ action: "none" }).params.action === "none");
+  const badAction = shape({ action: "open" });
+  check("★ 别的 action 去掉并说明", badAction.params.action === undefined && badAction.warnings.some((w) => w.includes("action")));
+  check("https 图片原样、没有提示", shape({ image: "https://x.example/a.png" }).params.image === "https://x.example/a.png" && shape({ image: "https://x.example/a.png" }).warnings.length === 0);
+  const http = shape({ image: "http://x.example/a.png", icon: "http://x.example/i.png" });
+  check("★ 公网的 http 图片、图标去掉，warnings 里说手机只加载 https", http.params.image === undefined && http.params.icon === undefined &&
+    http.warnings.length === 2 && http.warnings.every((w) => w.includes("https")), JSON.stringify(http));
+  const lan = shape({ image: "http://192.168.1.20/snap.jpg" });
+  check("★ 局域网的 http 地址留着（新版 App 在同一个网络里能加载），照样提醒", lan.params.image === "http://192.168.1.20/snap.jpg" && lan.warnings[0]?.includes("局域网"));
+  check("局域网地址的判断", isLocalHost("10.0.0.2") && isLocalHost("172.16.5.1") && isLocalHost("cam.local") && isLocalHost("169.254.1.1") && isLocalHost("[fd00::1]") &&
+    !isLocalHost("172.32.0.1") && !isLocalHost("example.com") && !isLocalHost("8.8.8.8"));
+  // 和 App 的 MediaURL.isLocal 一样，只认 ATS 的 NSAllowsLocalNetworking 放行的（:: 开头的 IPv6 按第一组是 0 算、不算局域网）
+  const lanHosts = ["localhost", "nas", "raspberrypi", "nas-01", "NAS", "cam.local", "127.0.0.1", "192.168.1.20", "[::1]", "fe80::1", "[fd12:3456::1]", "fc00::1"];
+  const notLan = ["nas.lan", "router.home.arpa", "app.localhost", ".local", "1nas", "2130706433", "my_nas", "nas.", "10.0.0.256", "::ffff:c0a8:101", "::fe80:1", "fec0::1", "2001:db8::1", ""];
+  check("★ 局域网的名字按 App 的规矩：不带点的名字（localhost、nas）、.local、私有和链路本地的地址算；.lan、.home.arpa 不算",
+    lanHosts.every(isLocalHost) && !notLan.some(isLocalHost),
+    `${lanHosts.filter((h) => !isLocalHost(h)).join(" ")} | ${notLan.filter(isLocalHost).join(" ")}`);
+  const numeric = shape({ image: "http://2130706433/a.jpg", icon: "http://127.1/i.png" });
+  check("★ 一串数字、简写的 IP（new URL 会规整成 127.0.0.1）按写的认：App 不加载，去掉", numeric.params.image === undefined && numeric.params.icon === undefined, JSON.stringify(numeric));
+  check("带用户名、端口、大写的照样认", shape({ image: "HTTP://user@NAS:8080/a.jpg" }).params.image !== undefined && shape({ image: "http://[fd00::1]:8080/a.jpg" }).params.image !== undefined);
+  const nas = shape({ image: "http://nas:8080/snap.jpg" });
+  check("★ http://nas/ 这种不带点的名字留着、照样提醒", nas.params.image === "http://nas:8080/snap.jpg" && nas.warnings.length === 1 && nas.warnings[0].includes("局域网"), JSON.stringify(nas));
+  const dotted = shape({ image: "http://nas.lan/snap.jpg", icon: "http://router.home.arpa/i.png" });
+  check("★ .lan、.home.arpa 的 http 去掉（App 不加载），提示改写 IP 或 .local（局域网里换 https 多半做不到）", dotted.params.image === undefined && dotted.params.icon === undefined &&
+    dotted.warnings.length === 2 && dotted.warnings.every((w) => w.includes("IP") && w.includes(".local")) &&
+    dotted.warnings[0].startsWith("image") && dotted.warnings[1].startsWith("icon"), JSON.stringify(dotted));
+  check("简写的 IP、末尾多个点的名字也给局域网的写法", numeric.warnings.length === 2 && numeric.warnings.every((w) => w.includes("IP")) &&
+    shape({ image: "http://nas./a.jpg" }).warnings[0]?.includes(".local"), JSON.stringify(numeric));
+  check("公网的 http 不提局域网的写法", http.warnings.every((w) => !w.includes(".local")) &&
+    shape({ image: "http://134744072/a.jpg" }).warnings.every((w) => !w.includes(".local")), JSON.stringify(http));
+  const groupLan = shape({ image: "http://192.168.1.20/snap.jpg", icon: "http://nas.local/i.png" }, { group: true });
+  check("★ 群里的局域网 http 图片、图标：留着给群主自己的手机，另说成员的手机不加载、要 https", groupLan.params.image === "http://192.168.1.20/snap.jpg" &&
+    groupLan.params.icon === "http://nas.local/i.png" && groupLan.warnings.length === 4 &&
+    ["image", "icon"].every((field) => groupLan.warnings.some((w) => w.startsWith(field) && w.includes("群成员") && w.includes("https"))), JSON.stringify(groupLan));
+  check("没有成员的通道不提成员", !lan.warnings.some((w) => w.includes("群成员")));
+  check("群里的 https 图片不提醒", shape({ image: "https://x.example/a.png" }, { group: true }).warnings.length === 0);
+  check("不是网址的图片去掉", shape({ image: "not a url" }).params.image === undefined && shape({ image: "not a url" }).warnings.length === 1);
+  check("soundUrl：https 留着", shape({ soundUrl: " https://tts.example/a.mp3 " }).params.soundUrl === "https://tts.example/a.mp3");
+  check("★ soundUrl：http、太长的去掉并说明", shape({ soundUrl: "http://tts.example/a.mp3" }).params.soundUrl === undefined &&
+    shape({ soundUrl: `https://tts.example/${"a".repeat(600)}` }).params.soundUrl === undefined && shape({ soundUrl: `https://tts.example/${"a".repeat(600)}` }).warnings[0]?.includes("512"));
+  const groupSound = shape({ soundUrl: "https://tts.example/a.mp3" }, { group: true });
+  check("★ 群里的 soundUrl：照样下发（群主自己的手机下载），说明成员不下载、响自己给这个群选的铃声", groupSound.params.soundUrl === "https://tts.example/a.mp3" &&
+    groupSound.warnings.includes(GROUP_SOUND_URL) && GROUP_SOUND_URL.includes("群成员") && GROUP_SOUND_URL.includes("选的铃声"), JSON.stringify(groupSound));
+  check("个人通道的 soundUrl 不提成员", shape({ soundUrl: "https://tts.example/a.mp3" }).warnings.length === 0);
+  check("群里不出声的这条（passive、sound=none）本来就不带链接铃声，不提", shape({ soundUrl: "https://tts.example/a.mp3", level: "passive" }, { group: true }).warnings.length === 0 &&
+    shape({ soundUrl: "https://tts.example/a.mp3", sound: "none" }, { group: true }).warnings.length === 0);
+  const groupCall = shape({ call: "1", soundUrl: "https://tts.example/a.mp3" }, { group: true });
+  check("★ 群里 call=1 照常：留着、只有原来的连响说明，不说成员不连响", groupCall.params.call === "1" && groupCall.warnings.includes(CALL_NOTE) &&
+    groupCall.warnings.filter((w) => w.includes("call")).length === 1 && groupCall.warnings.length === 2, JSON.stringify(groupCall));
+  const ttl = shape({ ttl: "600" });
+  check("★ ttl 换算成到期时刻", ttl.expiresAt === 1_000_000 + 600_000 && ttl.params.ttl === "600" && ttl.warnings.length === 0);
+  const longTtl = shape({ ttl: String(TTL_MAX_SECONDS * 2) });
+  check("★ ttl 最长 30 天，超了按 30 天算并说明", longTtl.expiresAt === 1_000_000 + TTL_MAX_SECONDS * 1000 && longTtl.warnings[0]?.includes("30 天"));
+  const zero = shape({ ttl: "0" });
+  check("★ ttl ≤ 0：不存进历史、没有到期时刻", zero.params.isArchive === "0" && zero.expiresAt === undefined && zero.params.ttl === undefined);
+  check("ttl ≤ 0 但明写了 isArchive=1：以明写的为准", shape({ ttl: "-5", isArchive: "1" }).params.isArchive === "1");
+  check("ttl 乱写：去掉并说明", shape({ ttl: "明天" }).params.ttl === undefined && shape({ ttl: "明天" }).warnings[0]?.includes("ttl"));
+  const call = shape({ call: "1" });
+  check("★ call=1 出声的消息：留着，并说明会连响", call.params.call === "1" && call.warnings.includes(CALL_NOTE));
+  const quietCall = shape({ call: "1", level: "passive" });
+  check("★ call=1 但这条不出声（passive）：去掉，说明没生效", quietCall.params.call === undefined && quietCall.warnings.includes(CALL_SILENT));
+  check("call=1 + sound=silence 同样不生效", shape({ call: "1", sound: "silence" }).params.call === undefined);
+  check("call=0 不带", shape({ call: "0" }).params.call === undefined && shape({ call: "0" }).warnings.length === 0);
+  check("★ level=critical：说明暂时按时效性送达", shape({ level: "critical" }).warnings.includes(CRITICAL_PENDING) && CRITICAL_PENDING.includes("时效性"));
+  check("★ 不是内置铃声：提醒一句", shape({ sound: "foghorn.caf" }).warnings.some((w) => w.includes("foghorn.caf")));
+  const alias = shape({ sound: "Bell.caf" });
+  check("★ 别的推送工具常写的铃声名：换成听起来最接近的内置铃声（带 .caf，系统按文件名找），不提醒", alias.params.sound === "chime_soft.caf" && alias.warnings.length === 0, JSON.stringify(alias));
+  check("急促的归告警、旋律的归叮咚，带不带 .caf 都认",
+    shape({ sound: "alarm" }).params.sound === "alert_urgent.caf" && shape({ sound: "horn" }).params.sound === "alert_siren.caf"
+      && shape({ sound: "suspense" }).params.sound === "alert_radar.caf" && shape({ sound: " minuet.caf " }).params.sound === "chime_rise.caf");
+  const foreign = ["alarm", "anticipate", "bell", "birdsong", "bloom", "calypso", "chime", "choo", "descent", "electronic", "fanfare", "glass", "gotosleep",
+    "healthnotification", "horn", "ladder", "mailsent", "minuet", "multiwayinvitation", "newmail", "newsflash", "noir", "paymentsuccess", "shake",
+    "sherwoodforest", "spell", "suspense", "telegraph", "tiptoes", "typewriters", "update"];
+  const unmapped = foreign.filter((name) => !BUILTIN_SOUNDS.includes((builtinForAlias(`${name}.caf`) ?? "").replace(/\.caf$/, "")));
+  check(`★ 对照表的 ${foreign.length} 个名字都落在内置铃声上`, unmapped.length === 0, unmapped.join(" "));
+  check("★ 接收者手机上真有这个名字的铃声（同步过的选择、默认铃声）：不换，响他的",
+    shape({ sound: "bell.caf" }, { recipients: [{ prefs: { sounds: { c: "bell.caf" } } }] }).params.sound === "bell.caf"
+      && shape({ sound: "glass" }, { recipients: [{ prefs: { defaultSound: "Glass.caf" } }] }).params.sound === "glass");
+  check("不在表里的原样留着（Object 原型上的名字也不算）", shape({ sound: "foghorn" }).params.sound === "foghorn"
+    && builtinForAlias("constructor") === undefined && builtinForAlias("__proto__") === undefined && builtinForAlias(undefined) === undefined);
+  check("内置铃声、default、静音写法都不提醒", ["alert_siren", "alert_siren.caf", "CHIME_SOFT", "default", "none", "silence", "mute"].every((sound) => shape({ sound }).warnings.length === 0));
+  check("接收者同步过的自定义铃声不提醒", !unknownSound("rec_1733.caf", [{ prefs: { sounds: { c: "rec_1733.caf" } } }]) && !unknownSound("imp_2", [{ prefs: { defaultSound: "imp_2.caf" } }]) && unknownSound("x", [{ prefs: {} }]));
+  check("★ 群组里的 autoCopy=1：说明成员那里只留复制按钮", shape({ autoCopy: "1" }, { group: true }).warnings.includes(GROUP_AUTOCOPY) && shape({ autoCopy: "1" }).warnings.length === 0);
+  check("不改原来的参数对象", (() => { const p = { action: "open" }; shape(p); return p.action === "open"; })());
+}
+
+console.log("\n★ 铃声：静音的几种写法，call / sound_url 只跟着出声的通知走");
+{
+  check("silence、silent、mute（带不带 .caf）都是静音", ["silence", "silent", "MUTE", "silence.caf", "none"].every((s) => isSilentSound(s) && buildPayload({ body: "b", sound: s }, "c").aps.sound === undefined));
+  check("别的名字原样传", buildPayload({ body: "b", sound: "alert_siren" }, "c").aps.sound === "alert_siren" && !isSilentSound("alert_siren"));
+  const loud = buildPayload({ body: "b", call: "1", soundUrl: "https://tts.example/a.caf" }, "c");
+  check("★ 出声的：顶层带 call=1、sound_url", loud.call === "1" && loud.sound_url === "https://tts.example/a.caf" && loud.aps.sound === "default", JSON.stringify(loud));
+  const passive = buildPayload({ body: "b", call: "1", soundUrl: "https://tts.example/a.caf", level: "passive" }, "c");
+  check("★ 不出声的（passive）不带 call、sound_url：不能因为它们反而响起来", passive.call === undefined && passive.sound_url === undefined && passive.aps.sound === undefined);
+  check("sound=none 同样不带", buildPayload({ body: "b", call: "1", sound: "none" }, "c").call === undefined);
+  check("ttl 不原样下发（换算成 expires，见下）", buildPayload({ body: "b", ttl: "60" }, "c").ttl === undefined);
+}
+
+console.log("\n★ 服务端写的文字带本地化的键");
+{
+  const p = buildPayload({ title: "🔴 官网 掉线了", body: "x", loc: { title: ["🔴 %@ 掉线了", "官网"], body: ["正文 %@", "1"] } }, "c");
+  check("★ title-loc-key / title-loc-args、loc-key / loc-args，原来的 title、body 照旧留着（旧版 App 兜底）",
+    p.aps.alert["title-loc-key"] === "🔴 %@ 掉线了" && JSON.stringify(p.aps.alert["title-loc-args"]) === '["官网"]' && p.aps.alert["loc-key"] === "正文 %@" &&
+    JSON.stringify(p.aps.alert["loc-args"]) === '["1"]' && p.aps.alert.title === "🔴 官网 掉线了" && p.loc === undefined, JSON.stringify(p));
+  const sealed = buildPayload({ ciphertext: "x", iv: "y" }, "c", { id: "cid", name: "通道" });
+  check("加密消息的占位正文也带键", sealed.aps.alert["loc-key"] === "🔒 加密消息" && sealed.aps.alert.body === "🔒 加密消息");
+  check("发送方给不了 loc：它不是推送参数", paramsFromJson({ body: "b", loc: { title: ["x"] }, reason: "expired" }).loc === undefined && paramsFromJson({ body: "b", reason: "expired" }).reason === undefined);
+}
+
+console.log("\n★ 载荷预算：markdown 放不下就整个拿掉，正文的纯文字留着");
+{
+  const { env, channel, recipients } = makeEnv();
+  const long = "**粗** " + "长".repeat(1000);
+  const report = await deliver(env, channel, recipients, paramsFromJson({ markdown: long }));
+  const sent = apns.at(-1)?.payload;
+  check("★ 推出去没有 markdown、没有 fmt，正文是纯文字", sent && sent.markdown === undefined && sent.fmt === undefined && sent.aps.alert.body.startsWith("粗 长"), JSON.stringify(sent?.aps?.alert).slice(0, 80));
+  check("★ warnings 说明格式没了、文字还在；不算截短", report.warnings.includes(MARKDOWN_DROPPED) && !report.truncated && sent.truncated === undefined, JSON.stringify(report.warnings));
+  const small = await deliver(env, channel, recipients, paramsFromJson({ markdown: "**短的**" }));
+  check("放得下的照常带原文", apns.at(-1)?.payload.markdown === "**短的**" && apns.at(-1)?.payload.fmt === "md" && small.warnings.length === 0);
+}
+
+console.log("\n★ ttl：payload 带到期时刻，5 分钟以上的排上到期撤回，cron 到点推出去");
+{
+  const { env, kv, channel, recipients } = makeEnv();
+  const before = Date.now();
+  const r = await deliver(env, channel, recipients, { body: "验证码 482913", ttl: "600", id: "otp" });
+  const sent = apns.at(-1)?.payload;
+  check("★ payload 带 expires（Unix 秒）", typeof sent?.expires === "number" && sent.expires >= Math.floor((before + 600_000) / 1000) && sent.expires <= Math.floor((Date.now() + 600_000) / 1000), JSON.stringify(sent?.expires));
+  check("★ 同一个到期时刻也交给 APNs（apns-expiration，Unix 秒）：手机离线时，过了期 Apple 就不再投递", apns.at(-1)?.headers["apns-expiration"] === String(sent?.expires), JSON.stringify(apns.at(-1)?.headers));
+  await deliver(env, channel, recipients, { body: "没有有效期", id: "plain" });
+  check("没带 ttl 的不带 apns-expiration（照 Apple 的默认）", apns.at(-1)?.payload.id === "plain" && apns.at(-1)?.headers["apns-expiration"] === undefined, JSON.stringify(apns.at(-1)?.headers));
+  const meta = kv.meta.get("expire:chan0001:otp");
+  check("★ 排上了到期撤回：只有通道 id、消息 id 和时刻，值为空", kv.store.get("expire:chan0001:otp") === "" && meta?.channelId === "chan0001" && meta?.messageId === "otp" && meta?.at === sent.expires * 1000 + (meta.at % 1000) && !JSON.stringify(meta).includes("482913"), JSON.stringify(meta));
+  check("KV 自己过期比到期时刻多留一天", kv.ttl.get("expire:chan0001:otp") >= 600 + 86_400 - 2);
+  check("没有提示", r.warnings.length === 0, JSON.stringify(r.warnings));
+
+  await deliver(env, channel, recipients, { body: "短的", ttl: "60", id: "short" });
+  check("★ 5 分钟以内的不排（cron 赶不上），只靠手机按 expires 清理", !kv.store.has("expire:chan0001:short") && typeof apns.at(-1)?.payload.expires === "number");
+
+  const pushes = apns.length;
+  await runReminders(env, Date.now() + 5 * 60_000);
+  check("没到点的不撤", apns.length === pushes && kv.store.has("expire:chan0001:otp"));
+  const report = await runReminders(env, meta.at + 1000);
+  const retraction = apns.at(-1)?.payload;
+  check("★ 到点推一条到期撤回：delete=1、同一个 id、reason=expired、标题「此消息已过期」、静默",
+    report.expired === 1 && retraction?.delete === "1" && retraction.id === "otp" && retraction.reason === "expired" &&
+    retraction.aps.alert.title === EXPIRED_TITLE && retraction.aps["interruption-level"] === "passive" && !JSON.stringify(retraction).includes("482913"), JSON.stringify(retraction));
+  check("推完删掉记录", !kv.store.has("expire:chan0001:otp"));
+  check("再跑一轮什么都不推", (await runReminders(env, meta.at + 60_000)).expired === 0);
+
+  await deliver(env, channel, recipients, { body: "v1", ttl: "600", id: "upd" });
+  check("前置：排上了", kv.store.has("expire:chan0001:upd"));
+  await deliver(env, channel, recipients, { body: "v2 不带 ttl", id: "upd" });
+  check("★ 同一个 id 的新一版没带 ttl：到期撤回作废，不会到点把新的一版撤掉", !kv.store.has("expire:chan0001:upd"));
+  await deliver(env, channel, recipients, { body: "v1", ttl: "600", id: "gone" });
+  await deliver(env, channel, recipients, { delete: "1", id: "gone" });
+  check("撤回了的也作废", !kv.store.has("expire:chan0001:gone"));
+  check("cancelExpiry 没有记录时返回 false", (await cancelExpiry(env, "chan0001", "nothing")) === false);
+
+  await deliver(env, channel, recipients, { body: "v1", ttl: "600", id: "stale" });
+  const staleAt = kv.meta.get("expire:chan0001:stale").at;
+  kv.meta.set("expire:chan0001:stale", { ...kv.meta.get("expire:chan0001:stale"), sentAt: 1 });
+  const listedOld = { ...kv.meta.get("expire:chan0001:stale") };
+  const origList = kv.list;
+  // 列表是旧的（列到的发出时刻和再读一遍的对不上）：不推
+  kv.list = async (opts) => { const out = await origList.call(kv, opts); out.keys = out.keys.map((k) => (k.name === "expire:chan0001:stale" ? { ...k, metadata: { ...listedOld, sentAt: 2 } } : k)); return out; };
+  const beforeStale = apns.length;
+  await runReminders(env, staleAt + 1000);
+  kv.list = origList;
+  check("★ 列表是旧的、这一版已经换了：不推", apns.filter((a, i) => i >= beforeStale && a.payload.id === "stale").length === 0);
+}
+
+console.log("\n★ ttl 和重复提醒：到期之后不再提醒");
+{
+  const { env, channel, recipients, pending } = makeEnv();
+  const short = await deliver(env, channel, recipients, { body: "b", ttl: "120", repeat: "5", id: "rt1" });
+  check("★ 比提醒间隔还短：只推这一次，说明原因", short.repeat === undefined && pending("rt1") === null && short.warnings.some((w) => w.includes("ttl")), JSON.stringify(short.warnings));
+  const capped = await deliver(env, channel, recipients, { body: "b", ttl: "900", repeat: "5", id: "rt2" });
+  check("★ 有效期 15 分钟：提醒到期为止（不是一小时）", capped.repeat && capped.repeat.until <= Date.now() + 900_000 && pending("rt2")?.until === capped.repeat.until, JSON.stringify(capped.repeat));
+}
+
+console.log("\n★ 到期撤回每个通道最多 100 条");
+{
+  const { env, kv, channel, recipients } = makeEnv();
+  for (let i = 0; i < MAX_EXPIRIES_PER_CHANNEL; i++) await kv.put(`expire:chan0001:full${i}`, "", { metadata: { at: Date.now() + 3_600_000, sentAt: 1, channelId: "chan0001", messageId: `full${i}` } });
+  const r = await deliver(env, channel, recipients, { body: "b", ttl: "3600", id: "over" });
+  check("★ 满了：照常送达，不排，说明一声", r.delivered > 0 && !kv.store.has("expire:chan0001:over") && r.warnings.includes(EXPIRY_FULL), JSON.stringify(r.warnings));
+}
+
+console.log("\n★ 限流分档：超过 60 条静默送达，超过 300 条才拒收");
+{
+  const { env, channel, recipients } = makeEnv();
+  const deny = { limit: async () => ({ success: false }) };
+  const allowAll = { limit: async () => ({ success: true }) };
+  check("没超软上限：ok", (await pushGate({ ...env, RL_PUSH: allowAll, RL_PUSH_HARD: deny }, channel, recipients)) === "ok");
+  check("★ 超过软上限、没到硬上限：soft", (await pushGate({ ...env, RL_PUSH: deny, RL_PUSH_HARD: allowAll }, channel, recipients)) === "soft");
+  check("两个都超：hard", (await pushGate({ ...env, RL_PUSH: deny, RL_PUSH_HARD: deny }, channel, recipients)) === "hard");
+  check("★ 没配硬上限的绑定（旧的部署）：照旧直接拒收，不会变成不设上限", (await pushGate({ ...env, RL_PUSH: deny }, channel, recipients)) === "hard");
+  const r = await deliver(env, channel, recipients, { body: "第 61 条", level: "timeSensitive", sound: "alert_siren", repeat: "5", id: "flood" }, { throttled: true });
+  const sent = apns.at(-1)?.payload;
+  check("★ 静默送达：passive、不带铃声、不排重复提醒，warnings 写明", sent?.aps["interruption-level"] === "passive" && sent.aps.sound === undefined && r.repeat === undefined && r.warnings.includes(THROTTLED_QUIET), JSON.stringify(sent?.aps));
+
+  // 告警风暴里同一件事的重发落进了软上限：自己静默、不排新提醒，但之前那一版正在响的提醒不能停
+  const storm = makeEnv();
+  const firing = await deliver(storm.env, storm.channel, storm.recipients, { body: "db-down", level: "timeSensitive", repeat: "5", id: "db-down" });
+  check("先排上了重复提醒", firing.repeat !== undefined && storm.pending("db-down") !== null);
+  await deliver(storm.env, storm.channel, storm.recipients, { body: "db-down", level: "timeSensitive", repeat: "5", id: "db-down" }, { throttled: true });
+  check("★ 被限流压成静默的重发：正在响的提醒照旧（原先它把提醒取消了，告警风暴里提醒反而停了）", storm.pending("db-down") !== null);
+  await deliver(storm.env, storm.channel, storm.recipients, { body: "已恢复", id: "db-down", status: "resolved" }, { throttled: true });
+  check("被限流的「已恢复」照样停掉提醒", storm.pending("db-down") === null);
+  await deliver(storm.env, storm.channel, storm.recipients, { body: "v1", repeat: "5", id: "cpu" });
+  await deliver(storm.env, storm.channel, storm.recipients, { body: "v2 不要提醒了", id: "cpu" }, { throttled: true });
+  check("被限流的新一版明说不重复（没带 repeat）：照样停掉", storm.pending("cpu") === null);
+
+  // 先过软上限、再过硬上限：两种提醒各一次。共用一个标记的话，被拒收的那些创建者一小时里都不知道
+  const notes = makeEnv();
+  const softGate = { ...notes.env, RL_PUSH: deny, RL_PUSH_HARD: allowAll };
+  const hardGate = { ...notes.env, RL_PUSH: deny, RL_PUSH_HARD: deny };
+  const before = apns.length;
+  await pushGate(softGate, notes.channel, notes.recipients);
+  await pushGate(softGate, notes.channel, notes.recipients);
+  await pushGate(hardGate, notes.channel, notes.recipients);
+  await pushGate(hardGate, notes.channel, notes.recipients);
+  const titles = apns.slice(before).map((n) => n.payload.aps.alert.title);
+  check("★ 先提醒「多出来的静默送达」，开始拒收时再提醒「已暂时拒收」，各自一小时一次",
+    titles.length === 2 && titles[0]?.includes("静默送达") && titles[1]?.includes("已暂时拒收"), JSON.stringify(titles));
+  check("两个标记各自一小时过期", notes.kv.ttl.get("rlnote:soft:chan0001") === 3600 && notes.kv.ttl.get("rlnote:chan0001") === 3600);
+}
+
 // ── 入口：整个 Worker 的 fetch，打包 src/index.ts ────────────────────
 
 await build({
@@ -1376,7 +1674,7 @@ console.log("\n★ /push：最多 20 个 key，超预算整批拒；预算按人
   check("★ 21 个 key → 400（原先上限 100）", tooMany.status === 400 && tooMany.json?.message.includes("20"), tooMany.text);
   const one = [{ devices: [{}] }];
   const fifty = Array.from({ length: 51 }, () => ({ devices: [{}, {}] }));
-  check("★ 每个 key 按「查通道 + 每人一次账号 + 每台设备 3 个 + 固定开销」估", batchCost({ memberIds: [] }, one) === 20 && batchCost({ memberIds: Array(50).fill("x") }, fifty) === 373,
+  check("★ 每个 key 按「查通道 + 每人一次账号 + 每台设备 3 个 + 固定开销」估", batchCost({ memberIds: [] }, one) === 22 && batchCost({ memberIds: Array(50).fill("x") }, fifty) === 375,
     `${batchCost({ memberIds: [] }, one)} ${batchCost({ memberIds: Array(50).fill("x") }, fifty)}`);
   const before = apns.length;
   const over = await read(hit(env, "/push", post({ device_keys: channels.slice(0, 5).map((c) => c.key), body: "大群" })));
@@ -1455,8 +1753,108 @@ console.log("\n★ /push：去重算收下，逐个 key 检查，失败说原因
   const alias = await push({ device_key: plain.key, title: "磁盘告警", msg: "磁盘满了", autocopy: true });
   check("★ /push 认别名和小写开关（原先 msg 被丢、autocopy 不生效）", alias.status === 200 && lastAlert().body === "磁盘满了" && apns.at(-1)?.payload.autocopy === "1", alias.text);
   const md = await push({ device_key: plain.key, markdown: "**只有 markdown**" });
-  check("/push 只给 markdown 也能推", md.status === 200 && lastAlert().body === "**只有 markdown**", md.text);
-  check("响应带 ignored", (await push({ device_key: plain.key, body: "b", call: "1" })).json?.data.ignored.includes("call"));
+  check("/push 只给 markdown 也能推：锁屏上是纯文字，原文在 markdown", md.status === 200 && lastAlert().body === "只有 markdown" && apns.at(-1)?.payload.markdown === "**只有 markdown**" && apns.at(-1)?.payload.fmt === "md", md.text);
+  check("响应带 ignored", (await push({ device_key: plain.key, body: "b", badge: "1" })).json?.data.ignored.includes("badge"));
+  const copyAlias = await push({ device_key: plain.key, body: "复制我", automaticallyCopy: "1" });
+  check("★ automaticallyCopy 也是 autoCopy 的写法", copyAlias.status === 200 && apns.at(-1)?.payload.autocopy === "1", copyAlias.text);
+}
+
+console.log("\n★ 入口：正文里没编码的网址、Server-Timing、超过软上限静默送达");
+{
+  const { env, channels: [ch] } = entryEnv();
+  const res = await read(hit(env, `/${ch.key}/${encodeURIComponent("构建完成 https:")}//ci.x.com/job/42`));
+  check("★ /{key}/构建完成 https://ci.x.com/job/42：整段送到正文，warnings 里提醒", res.status === 200 && lastAlert().body === "构建完成 https://ci.x.com/job/42" &&
+    lastAlert().title === undefined && res.json?.data.warnings.includes(PATH_REJOINED), `${res.text} ${JSON.stringify(lastAlert())}`);
+  const three = await read(hit(env, `/${ch.key}/a/b/c`));
+  check("三段照旧，不提醒", three.status === 200 && lastAlert().title === "a" && lastAlert().subtitle === "b" && lastAlert().body === "c" && three.json?.data.warnings.length === 0);
+  check(".send 后缀照旧去掉", (await hit(env, `/${ch.key}/t/${encodeURIComponent("正文三")}.send`)).status === 200 && lastAlert().body === "正文三");
+  const timing = three.headers.get("server-timing") ?? "";
+  check("★ 响应带 Server-Timing：deliver 和 total 的毫秒数", /deliver;dur=\d+/.test(timing) && /total;dur=\d+/.test(timing), timing);
+  const batch = await read(hit(env, "/push", post({ device_key: ch.key, body: "批量" })));
+  check("/push 也带 Server-Timing", /total;dur=\d+/.test(batch.headers.get("server-timing") ?? ""), batch.headers.get("server-timing"));
+
+  env.RL_PUSH = { limit: async () => ({ success: false }) };
+  env.RL_PUSH_HARD = { limit: async () => ({ success: true }) };
+  const soft = await read(hit(env, `/${ch.key}/${encodeURIComponent("第 61 条")}?level=timeSensitive`));
+  check("★ 超过软上限：照样 200、静默送达，warnings 写明", soft.status === 200 && apns.at(-1)?.payload.aps["interruption-level"] === "passive" && soft.json?.data.warnings.includes(THROTTLED_QUIET), soft.text);
+  env.RL_PUSH_HARD = { limit: async () => ({ success: false }) };
+  const hard = await read(hit(env, `/${ch.key}/${encodeURIComponent("第 301 条")}`));
+  check("★ 超过硬上限：429，说的是每分钟 300 条", hard.status === 429 && hard.json?.error.includes("300"), hard.text);
+  delete env.RL_PUSH;
+  delete env.RL_PUSH_HARD;
+
+  const ctxWork = [];
+  const deferred = await worker.fetch(new Request(`https://nfo.im/${ch.key}/defer`), env, { waitUntil: (p) => ctxWork.push(p) });
+  check("★ 推送统计交给 ctx.waitUntil，不挡着回应", deferred.status === 200 && ctxWork.length >= 1, String(ctxWork.length));
+  await Promise.all(ctxWork);
+}
+
+console.log("\n★ 网页发送：链接带着通道加密密钥时，在浏览器里用 WebCrypto 加密");
+{
+  const { env, channels: [ch] } = entryEnv();
+  const keyBytes = Buffer.alloc(32, 9);
+  const k = keyBytes.toString("base64url");
+  /** 在假的 DOM 里跑页面上的脚本，点一下发送，拿到它发出去的请求 */
+  const runPage = async (html, { pathname, hash }) => {
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
+    const el = (extra = {}) => ({ hidden: false, textContent: "", value: "", className: "", attrs: {}, listeners: {}, addEventListener(type, fn) { this.listeners[type] = fn; }, getAttribute(n) { return this.attrs[n] ?? null; }, focus() {}, click() {}, ...extra });
+    const els = { form: el({ hidden: /id="form"[^>]*hidden/.test(html) }), empty: el(), "empty-why": el(), sealed: el({ hidden: true }), "sealed-note": el({ hidden: true }), "plain-note": el(), title: el({ value: "磁盘满了" }), body: el({ value: "剩余 3%" }), send: el(), status: el(), "need-key": el() };
+    els.form.attrs["data-sealed"] = /data-sealed="1"/.test(html) ? "1" : null;
+    els.form.querySelector = () => null;
+    const sent = [];
+    const fakeFetch = async (path, init) => { sent.push({ path, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({ data: { delivered: 1 } }) }; };
+    const document = { documentElement: { lang: /<html lang="en"/.test(html) ? "en" : "zh-CN" }, getElementById: (id) => els[id] ?? null };
+    const location = { pathname, hash, reload() {} };
+    const window = { addEventListener() {}, crypto: globalThis.crypto };
+    new Function("document", "location", "window", "fetch", "crypto", script)(document, location, window, fakeFetch, globalThis.crypto);
+    if (els.form.listeners.submit) {
+      await els.form.listeners.submit({ preventDefault() {} });
+      for (let i = 0; i < 20 && sent.length === 0 && !els.status.className.includes("bad"); i++) await new Promise((r) => setTimeout(r, 5));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return { els, sent };
+  };
+  const open = (box) => {
+    const raw = Buffer.from(box.ciphertext, "base64");
+    const d = createDecipheriv("aes-256-gcm", keyBytes, Buffer.from(box.iv, "base64"));
+    d.setAuthTag(raw.subarray(raw.length - 16));
+    return JSON.parse(Buffer.concat([d.update(raw.subarray(0, raw.length - 16)), d.final()]).toString("utf8"));
+  };
+  const page = (await read(hit(env, "/send"))).text;
+  const plain = await runPage(page, { pathname: "/send", hash: `#${ch.key}` });
+  check("没带密钥：照旧发明文", plain.sent[0]?.path === `/${ch.key}` && plain.sent[0].body.body === "剩余 3%" && plain.sent[0].body.ciphertext === undefined, JSON.stringify(plain.sent));
+  const sealed = await runPage(page, { pathname: "/send", hash: `#${ch.key}&k=${k}` });
+  const box = sealed.sent[0]?.body ?? {};
+  check("★ 带了 &k=…：只发密文、nonce 和级别，没有明文", sealed.sent[0]?.path === `/${ch.key}` && box.ciphertext && box.iv && box.title === undefined && box.body === undefined && box.level === "active" && !JSON.stringify(box).includes("磁盘"), JSON.stringify(sealed.sent));
+  check("★ 和加密工具同一种格式：拿通道密钥解得开", (() => { try { const c = open(box); return c.title === "磁盘满了" && c.body === "剩余 3%"; } catch { return false; } })());
+  check("页面上写明在浏览器里加密", sealed.els.sealed.hidden === false && sealed.els["plain-note"].hidden === true);
+  const pushed = await read(hit(env, `/${ch.key}`, post(box)));
+  check("★ 这样发出去的请求服务端照收，密文原样到手机", pushed.status === 200 && apns.at(-1)?.payload.ciphertext === box.ciphertext, pushed.text);
+  const broken = await runPage(page, { pathname: "/send", hash: `#${ch.key}&k=short` });
+  check("密钥不完整：不发，说明原因", broken.sent.length === 0 && broken.els.status.className.includes("bad"), broken.els.status.textContent);
+  const en = await read(hit(env, "/send", { headers: { "accept-language": "en-US,en;q=0.9" } }));
+  check("★ 英文浏览器打开是英文页，脚本是同一段（CSP 哈希一样）", en.text.includes('<html lang="en">') && en.text.includes("Send a notification") && /<script>([\s\S]*?)<\/script>/.exec(en.text)?.[1] === /<script>([\s\S]*?)<\/script>/.exec(page)?.[1] && en.headers.get("vary") === "Accept-Language");
+  check("中文是默认", page.includes('<html lang="zh-CN">') && page.includes("发一条通知"));
+
+  // 发送令牌的网页 /s/{令牌}：只收加密的通道，链接没带密钥时不给能发明文的表单；带了就在浏览器里加密
+  const secret = "owner-secret-for-token-page";
+  const t = entryEnv([{ owner: { secretHash: createHash("sha256").update(secret).digest("hex") }, policy: { e2eOnly: true } }]);
+  const [sealedCh] = t.channels;
+  const made = await read(hit(t.env, `/account/${sealedCh.ownerId}/channels/${sealedCh.id}/tokens`, post({ name: "家人网页" }, { authorization: `Bearer ${secret}` })));
+  const token = made.json?.data?.value;
+  check("前置：建好一个发送令牌", typeof token === "string" && token.startsWith("st_"), made.text);
+  const tokenPage = await read(hit(t.env, `/s/${token}`));
+  check("★ 只收加密的通道：网页 200，说明要带加密密钥，表单藏着", tokenPage.status === 200 && tokenPage.text.includes("只收端到端加密") && /<form id="form" novalidate hidden data-sealed="1">/.test(tokenPage.text), tokenPage.text.slice(0, 300));
+  const noKey = await runPage(tokenPage.text, { pathname: `/s/${token}`, hash: "" });
+  check("★ 链接没带密钥：脚本不亮出表单，什么也发不出去", noKey.els.form.hidden === true && noKey.sent.length === 0);
+  const withKey = await runPage(tokenPage.text, { pathname: `/s/${token}`, hash: `#k=${k}` });
+  const tokenBox = withKey.sent[0]?.body ?? {};
+  check("★ 带了密钥：亮出表单，只发密文", withKey.els.form.hidden === false && withKey.sent[0]?.path === `/${token}` && tokenBox.ciphertext && tokenBox.body === undefined, JSON.stringify(withKey.sent));
+  check("拿通道密钥解得开", (() => { try { return open(tokenBox).body === "剩余 3%"; } catch { return false; } })());
+  const viaToken = await read(hit(t.env, `/${token}`, post(tokenBox)));
+  check("★ 只收加密的通道收下了网页加密发来的消息", viaToken.status === 200 && apns.at(-1)?.payload.ciphertext === tokenBox.ciphertext && apns.at(-1)?.payload.from === "家人网页", viaToken.text);
+  const enToken = await read(hit(t.env, `/s/${token}`, { headers: { "accept-language": "en" } }));
+  check("令牌网页也有英文版", enToken.text.includes('<html lang="en">') && enToken.text.includes("only accepts end-to-end encrypted"));
 }
 
 console.log("\n★ 入口：撤回");

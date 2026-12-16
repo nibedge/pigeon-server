@@ -30,6 +30,8 @@ const SUSPENDED = "susp:";
 const DEAD = "dead:";
 /** 被机主移出账号的设备，按「账号 id : token 的 SHA-256」存。见 markRemovedDevice */
 const REMOVED_DEVICE = "rmdev:";
+/** 离线补收另存的消息（见 missed.ts）。删账号时按 miss:{账号 id}: 一把清掉 */
+const MISSED = "miss:";
 /** 服务端设置。目前只有一项：接收举报通知的通道 id，由 npm run mod -- inbox 写入 */
 const CONFIG_MOD_CHANNEL = "config:mod_channel";
 
@@ -1180,6 +1182,10 @@ export async function deleteAccount(env: Env, account: Account): Promise<void> {
     }
     // 这个账号移除设备时立的墓碑：账号没了，它们再也拦不着谁，留着只是多存一份「哪台设备在这个账号里待过」
     for (const name of await listKeys(env, `${REMOVED_DEVICE}${account.id}:`)) {
+      await env.PIGEON_KV.delete(name);
+    }
+    // 离线补收替各台设备存着的消息：本来最多 72 小时就过期，账号删了就不等了
+    for (const name of await listKeys(env, `${MISSED}${account.id}:`)) {
       await env.PIGEON_KV.delete(name);
     }
     await env.PIGEON_KV.delete(ACCOUNT + account.id);

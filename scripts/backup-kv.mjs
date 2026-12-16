@@ -18,6 +18,8 @@
  *
  * 备份文件是 gzip 压缩的 JSON，权限 600。里面有账号凭据的摘要、设备推送令牌、举报原文、暂存的重复提醒内容 ——
  * 和线上数据一样敏感，所以不许写进仓库目录（仓库是公开的），默认放在家目录下。
+ * 离线补收替各台设备存着的消息（miss:，最多 72 小时）不导出：那是推送内容，恢复回去也早过了用处。
+ * 真要导出，用 --prefix miss: 明说
  *
  * 恢复只写不删：备份里有的键按备份的值、metadata、过期时刻写回（已存在的同名键被覆盖），备份里没有的键不动；
  * 过期时刻已经过了（或不到一分钟）的跳过。要回到备份那一刻的完整状态，得先自己清空命名空间 —— 这一步脚本不做。
@@ -47,6 +49,8 @@ const VALUE_MAX_BYTES = 25 * 1024 * 1024;
 const REMOTE_CONCURRENCY = 4;
 const LOCAL_CONCURRENCY = 8;
 const MAX_ATTEMPTS = 4;
+/** 不导出的前缀（除非 --prefix 明说要）：离线补收替设备存着的消息，见 src/missed.ts */
+const SKIPPED_PREFIXES = ["miss:"];
 
 // ── 参数 ────────────────────────────────────────────────────────────
 
@@ -480,7 +484,11 @@ async function exportKV(opts) {
   try {
     console.log(`从${where}列出${opts.prefixes.length ? ` ${opts.prefixes.join(" ")} 开头的` : "全部"}键…`);
     listed = await store.list(opts.prefixes);
-    names = [...listed.keys()].sort();
+    names = [...listed.keys()]
+      .filter((name) => !SKIPPED_PREFIXES.some((p) => name.startsWith(p)) || opts.prefixes.some((p) => p && name.startsWith(p)))
+      .sort();
+    const skipped = listed.size - names.length;
+    if (skipped > 0) console.log(`跳过离线补收暂存的消息 ${skipped} 条（推送内容，不进备份）`);
     // 线上每个键起一次 wrangler，慢；本地直接读库，一眨眼
     const slow = !opts.local && names.length > 200;
     console.log(`共 ${names.length} 个键，逐个读取${slow ? `（每秒约 ${store.concurrency - 1} 个，要一会儿）` : ""}`);

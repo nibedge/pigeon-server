@@ -369,7 +369,9 @@ console.log("\n★ 发送令牌的网页 /s/{令牌}");
 
   await O.as("PATCH", `/account/${O.id}/channels/${gid}`, { policy: { e2eOnly: true } });
   const sealed = await call("GET", `/s/${nas.value}`);
-  check("★ 只收加密的群：网页直接说发不了，不给表单（网页发的是明文）", sealed.status === 403 && sealed.text.includes("只收端到端加密") && !sealed.text.includes("<form"), sealed.text.slice(0, 200));
+  // 网页能在浏览器里加密了（链接 # 后面带 k=…）：表单在，但默认藏着、标着 data-sealed；没带密钥时脚本不亮出它，只给说明
+  check("★ 只收加密的群：链接没带密钥时说清楚怎么办，表单藏着、只在带了加密密钥时由脚本亮出（网页不会发明文）",
+    sealed.status === 200 && sealed.text.includes("只收端到端加密") && /<form id="form" novalidate hidden data-sealed="1">/.test(sealed.text) && sealed.text.includes("k=…"), sealed.text.slice(0, 400));
   check("明文推给令牌 → 400", (await call("POST", `/${nas.value}`, { body: { body: "明文" } })).status === 400);
   // 加密工具带着令牌照样推得进来：README 里写的就是这一行 node pigeon-send.mjs https://nfo.im/st_xxxx --key …
   const groupKey = Buffer.alloc(32, 7).toString("base64url");

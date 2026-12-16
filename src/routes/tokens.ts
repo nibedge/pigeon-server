@@ -1,6 +1,7 @@
 import { suspensionRejection } from "../policy";
 import { allowKeyMiss } from "../push";
 import { RATE_WINDOW_SECONDS } from "../ratelimit";
+import { siteLanguage } from "../publicsite";
 import { fail, html, ok, scriptHash } from "../respond";
 import { TOKEN_SEND_SCRIPT, tokenPageStatus, tokenSendPage, type TokenPageState } from "../tokenpage";
 import {
@@ -98,20 +99,20 @@ export async function handleTokenPage(request: Request, env: Env, url: URL, segm
     state = { kind: "suspended" };
   } else if (found.token.disabled) {
     state = { kind: "disabled" };
-  } else if (found.channel.policy?.e2eOnly) {
-    // 只收加密的通道：网页发的是明文，填完点发送才被 400 拒掉太晚了 —— 打开就说清楚。
-    // 令牌本身照样能用（加密工具带着它推），所以不当成停用
-    state = { kind: "sealed" };
   } else {
     state = {
       kind: "ready",
       channelName: found.channel.name,
       tokenName: found.token.name,
       ...(found.token.maxLevel ? { maxLevel: found.token.maxLevel } : {}),
+      // 只收加密的通道：网页发明文会被 400 拒掉，链接里没带加密密钥时打开就说清楚、不给表单；
+      // 带了密钥（# 后面的 k=…）就在浏览器里加密好再发。令牌本身照样能用（加密工具带着它推）
+      ...(found.channel.policy?.e2eOnly ? { sealed: true } : {}),
     };
   }
   const hashes = state.kind === "ready" ? [await scriptHash(TOKEN_SEND_SCRIPT)] : [];
-  const res = html(tokenSendPage(url.host, state), tokenPageStatus(state), "no-store", hashes);
+  const res = html(tokenSendPage(url.host, state, siteLanguage(request, url)), tokenPageStatus(state), "no-store", hashes);
+  res.headers.set("vary", "Accept-Language");
   if (state.kind === "limited") res.headers.set("retry-after", String(RATE_WINDOW_SECONDS));
   return res;
 }
