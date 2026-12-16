@@ -1,0 +1,9 @@
+[Unit]
+Description=Check Pigeon operational status every fifteen minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+AccuracySec=30s
+RandomizedDelaySec=30s
+[Install]
+WantedBy=timers.target

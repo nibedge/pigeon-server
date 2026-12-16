@@ -1,0 +1,32 @@
+[Unit]
+Description=Pigeon private operational health and retention checks
+After=network-online.target pigeon.service nginx.service
+
+[Service]
+Type=oneshot
+User=pigeon
+Group=pigeon
+EnvironmentFile=/etc/pigeon/runtime.env
+WorkingDirectory=/opt/pigeon/current/runtime/node
+ExecStart=/usr/bin/python3 /opt/pigeon/ops/ops-monitor.py
+TimeoutStartSec=180
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/pigeon
+MemoryMax=256M
+TasksMax=32
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+StandardOutput=journal
+StandardError=journal

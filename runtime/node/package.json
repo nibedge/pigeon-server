@@ -1,0 +1,23 @@
+{
+  "name": "@pigeon/mainland-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "start": "node dist/server.mjs",
+    "backup": "node dist/backup.mjs",
+    "admin": "node dist/admin.mjs"
+  },
+  "dependencies": { "better-sqlite3": "13.2.0", "ipaddr.js": "2.2.0" },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.7.0"
+  }
+}

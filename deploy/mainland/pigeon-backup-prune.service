@@ -1,0 +1,13 @@
+[Unit]
+Description=Expire Pigeon disaster-recovery copies after 14 days
+[Service]
+Type=oneshot
+User=pigeon
+Group=pigeon
+ExecStart=/opt/pigeon/node/bin/node /opt/pigeon/current/runtime/node/dist/backup.mjs prune /var/lib/pigeon-backups
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/pigeon-backups

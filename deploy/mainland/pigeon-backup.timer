@@ -1,0 +1,8 @@
+[Unit]
+Description=Daily encrypted Pigeon backup
+[Timer]
+OnCalendar=*-*-* 04:30:00 Asia/Shanghai
+Persistent=true
+RandomizedDelaySec=300
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,38 @@
+# Merge only this dedicated host into the existing nginx configuration. Do not replace other sites.
+# Obtain the certificate separately before enabling the TLS server.
+server {
+    listen 80;
+    server_name pigeon.fhr.cool;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/pigeon-acme; }
+    location / { return 400 "Use HTTPS. This request was not processed.\n"; }
+}
+server {
+    listen 443 ssl;
+    server_name pigeon.fhr.cool;
+    ssl_certificate /etc/letsencrypt/live/pigeon.fhr.cool/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/pigeon.fhr.cool/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 1m;
+    client_body_timeout 15s;
+    # Path-style pushes include credentials and message text: never log $request or $request_uri.
+    access_log off;
+    error_log /dev/null crit;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    location / {
+        proxy_pass http://127.0.0.1:18860;
+        proxy_http_version 1.1;
+        proxy_set_header Host pigeon.fhr.cool;
+        proxy_set_header Connection "";
+        proxy_set_header CF-Connecting-IP "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Proto "";
+        # Overwrite, never append user-supplied values. These are the actual ingress peer observations.
+        proxy_set_header X-Pigeon-Client-IP $remote_addr;
+        proxy_set_header X-Pigeon-Client-Port $remote_port;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        proxy_send_timeout 30s;
+        proxy_request_buffering off;
+    }
+}
