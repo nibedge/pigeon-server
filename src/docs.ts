@@ -78,7 +78,7 @@ curl https://{site}/{key} -H 'content-type: application/json' -d '{"title":"发�
 | \`copy\` | 要一键复制的内容；没给时 App 会自己认验证码 |
 | \`autoCopy\` | \`1\`：展开通知或点开 App 时自动复制 \`copy\`，没给 \`copy\` 就复制正文（新版 App）。也可以写 \`automaticallyCopy\`。群组里不替成员改剪贴板，只留复制按钮 |
 | \`isArchive\` | \`0\`：不存进 App 历史 |
-| \`ttl\` | 有效期（秒，最长 30 天）：到点新版 App 从历史和通知中心删掉这条（收藏的不删）。5 分钟以上的，服务端到点再推一条到期撤回，锁屏上的也跟着消失，旧版 App 显示「此消息已过期」。手机离线时 Apple 替它存着的那一条，过了有效期也不再投递。\`0\`：不存进历史 |
+| \`ttl\` | 有效期（秒，最长 30 天）：到点新版 App 从历史和通知中心删掉这条（收藏的、稍后处理的不删）。5 分钟以上的，服务端到点再给收到了这条的新版 App 推一条到期撤回，锁屏上的也跟着消失。旧版 App 不认 \`ttl\`，这条照常留着。手机离线时 Apple 替它存着的那一条，过了有效期也不再投递。\`0\`：不存进历史 |
 | \`id\` | 同一件事的标识（64 字节以内）。同 id 的新消息原地替换旧的；撤回、停止重复提醒、实时活动、回执也靠它 |
 | \`status\` | \`firing\` / \`resolved\`：同一个 \`id\` 从进行中变成已恢复，App 算出持续了多久 |
 | \`repeat\` | 每隔几分钟再提醒一次（5–60），直到有人处理，最长一小时。见[重复提醒与认领](#repeat) |
@@ -270,7 +270,7 @@ curl https://{site}/hook/{key}/json -H 'content-type: application/json' -d '{"ev
 | \`level=critical\` | 拿到 Apple 的紧急提醒权限之前按时效性送达，\`warnings\` 里写明 |
 | \`sound\` | 认[内置铃声](#sounds)的名字；别的工具常用的铃声名（\`alarm\` \`bell\` \`glass\` \`minuet\`……）换成听起来最接近的内置铃声，对照表见[铃声](#sounds)；其余手机上没有的名字响默认铃声，\`warnings\` 里写明。\`silence\` \`silent\` \`mute\` 都是静音 |
 | \`soundUrl\` | 新版 App 下载后当这条的铃声 |
-| \`ttl\` | 有效期：到点从历史里删掉；5 分钟以上的，锁屏上的也撤掉 |
+| \`ttl\` | 有效期：新版 App 到点从历史里删掉，5 分钟以上的，锁屏上的也撤掉；旧版 App 照常留着 |
 | \`action\` | \`none\` 只打开 App，\`alert\` 打开消息并弹出复制、分享（新版 App） |
 | \`autoCopy\`、\`automaticallyCopy\` | 自动复制；没给 \`copy\` 时复制正文 |
 | \`markdown\` | 锁屏上是纯文字，App 里按格式显示 |

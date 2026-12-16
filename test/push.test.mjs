@@ -1363,9 +1363,21 @@ console.log("\n★ 载荷预算：markdown 放不下就整个拿掉，正文的�
   check("放得下的照常带原文", apns.at(-1)?.payload.markdown === "**短的**" && apns.at(-1)?.payload.fmt === "md" && small.warnings.length === 0);
 }
 
+/** 新版 App 登记的设备：报了认得到期撤回（supports: ["expiry"]） */
+const withExpiry = (account) => ({ ...account, devices: account.devices.map((d) => ({ ...d, supports: ["expiry"] })) });
+/** 同 makeEnv，只是接收者的设备都是新版 App 登记的；KV 里的账号也换上（cron 按 KV 里的算） */
+function expiryEnv(opts) {
+  const made = makeEnv(opts);
+  const recipients = made.recipients.map(withExpiry);
+  for (const account of recipients) made.kv.store.set(`acct:${account.id}`, JSON.stringify(account));
+  return { ...made, recipients };
+}
+/** 推给某台设备（推送令牌）的全部推送 */
+const pushesTo = (token, from = 0) => apns.slice(from).filter((a) => a.url.endsWith(`/${token}`));
+
 console.log("\n★ ttl：payload 带到期时刻，5 分钟以上的排上到期撤回，cron 到点推出去");
 {
-  const { env, kv, channel, recipients } = makeEnv();
+  const { env, kv, channel, recipients } = expiryEnv();
   const before = Date.now();
   const r = await deliver(env, channel, recipients, { body: "验证码 482913", ttl: "600", id: "otp" });
   const sent = apns.at(-1)?.payload;
@@ -1374,7 +1386,11 @@ console.log("\n★ ttl：payload 带到期时刻，5 分钟以上的排上到期
   await deliver(env, channel, recipients, { body: "没有有效期", id: "plain" });
   check("没带 ttl 的不带 apns-expiration（照 Apple 的默认）", apns.at(-1)?.payload.id === "plain" && apns.at(-1)?.headers["apns-expiration"] === undefined, JSON.stringify(apns.at(-1)?.headers));
   const meta = kv.meta.get("expire:chan0001:otp");
-  check("★ 排上了到期撤回：只有通道 id、消息 id 和时刻，值为空", kv.store.get("expire:chan0001:otp") === "" && meta?.channelId === "chan0001" && meta?.messageId === "otp" && meta?.at === sent.expires * 1000 + (meta.at % 1000) && !JSON.stringify(meta).includes("482913"), JSON.stringify(meta));
+  check("★ 排上了到期撤回：metadata 只有通道 id、消息 id 和时刻", meta?.channelId === "chan0001" && meta?.messageId === "otp" && meta?.at === sent.expires * 1000 + (meta.at % 1000) && !JSON.stringify(meta).includes("482913"), JSON.stringify(meta));
+  const devicesRecorded = JSON.parse(kv.store.get("expire:chan0001:otp") ?? "null");
+  check("★ 值是收到了这条的设备摘要（16 位十六进制），不含令牌、不含内容",
+    Array.isArray(devicesRecorded) && devicesRecorded.length === 1 && /^[0-9a-f]{16}$/.test(devicesRecorded[0]) &&
+    !kv.store.get("expire:chan0001:otp").includes("a".repeat(16)) && !kv.store.get("expire:chan0001:otp").includes("482913"), kv.store.get("expire:chan0001:otp"));
   check("KV 自己过期比到期时刻多留一天", kv.ttl.get("expire:chan0001:otp") >= 600 + 86_400 - 2);
   check("没有提示", r.warnings.length === 0, JSON.stringify(r.warnings));
 
@@ -1423,9 +1439,94 @@ console.log("\n★ ttl 和重复提醒：到期之后不再提醒");
   check("★ 有效期 15 分钟：提醒到期为止（不是一小时）", capped.repeat && capped.repeat.until <= Date.now() + 900_000 && pending("rt2")?.until === capped.repeat.until, JSON.stringify(capped.repeat));
 }
 
+console.log("\n★ 到期撤回只推给认得它的设备：旧版 App 当它是发送方撤回，连收藏的一起删");
+{
+  // 同一个账号两台：iPhone 装的新版（报了 expiry），iPad 还是 1.1 (155)（什么都没报）
+  const { env, kv, channel } = makeEnv();
+  const ipadToken = "c".repeat(64);
+  const mixed = { ...me, devices: [{ ...me.devices[0], supports: ["expiry"] }, { token: ipadToken, env: "sandbox", name: "iPad", addedAt: 0 }] };
+  kv.store.set("acct:acct0001", JSON.stringify(mixed));
+  const from = apns.length;
+  const r = await deliver(env, channel, [mixed], { body: "验证码 1", ttl: "600", id: "mix" });
+  check("前置：两台都送到了，都带 expires", r.delivered === 2 && pushesTo(ipadToken, from).length === 1 && typeof pushesTo(ipadToken, from)[0].payload.expires === "number");
+  const at = kv.meta.get("expire:chan0001:mix")?.at;
+  check("排上了，只记了 iPhone 一台", JSON.parse(kv.store.get("expire:chan0001:mix") ?? "[]").length === 1);
+  const before = apns.length;
+  const report = await runReminders(env, at + 1000);
+  check("★ 到点只推给 iPhone", report.expired === 1 && pushesTo(me.devices[0].token, before).length === 1 && pushesTo(me.devices[0].token, before)[0].payload.reason === "expired");
+  check("★ 旧版 App 的 iPad 什么都收不到（ttl 在它那里不起作用，这条照常留着）", pushesTo(ipadToken, before).length === 0);
+
+  // 全是旧版 App：根本不排，到点什么都不推
+  kv.store.set("acct:acct0001", JSON.stringify(me));
+  const old = await deliver(env, channel, [me], { body: "验证码 2", ttl: "600", id: "old" });
+  check("★ 收到的都是旧版 App：照常送达、带 expires，不排到期撤回", old.delivered === 1 && typeof apns.at(-1)?.payload.expires === "number" && !kv.store.has("expire:chan0001:old") && old.warnings.length === 0, JSON.stringify(old.warnings));
+  const quiet = apns.length;
+  await runReminders(env, Date.now() + 3_600_000);
+  check("到点什么都不推", apns.length === quiet);
+
+  // 排下之后这台装回了旧版（再登记时不报了）：到点不推
+  kv.store.set("acct:acct0001", JSON.stringify(withExpiry(me)));
+  await deliver(env, channel, [withExpiry(me)], { body: "验证码 3", ttl: "600", id: "downgrade" });
+  check("前置：排上了", kv.store.has("expire:chan0001:downgrade"));
+  kv.store.set("acct:acct0001", JSON.stringify(me));
+  const down = apns.length;
+  await runReminders(env, kv.meta.get("expire:chan0001:downgrade").at + 1000);
+  check("★ 到点时这台不再报 expiry：不推，记录删掉", apns.length === down && !kv.store.has("expire:chan0001:downgrade"));
+
+  // 同一个 id 的新一版带了 ttl、却只送到了旧版 App：之前那一版排下的作废，不会到点撤掉新的一版
+  kv.store.set("acct:acct0001", JSON.stringify(withExpiry(me)));
+  await deliver(env, channel, [withExpiry(me)], { body: "v1", ttl: "600", id: "swap" });
+  check("前置：v1 排上了", kv.store.has("expire:chan0001:swap"));
+  await deliver(env, channel, [me], { body: "v2", ttl: "900", id: "swap" });
+  check("★ v2 一台认得的都没送到：v1 的到期撤回作废", !kv.store.has("expire:chan0001:swap"));
+
+  // 这一版之前留下的空记录（不知道送到了谁）：一台都不推
+  kv.store.set("acct:acct0001", JSON.stringify(withExpiry(me)));
+  await kv.put("expire:chan0001:legacy", "", { metadata: { at: Date.now() - 1000, sentAt: 1, channelId: "chan0001", messageId: "legacy" } });
+  const legacy = apns.length;
+  await runReminders(env, Date.now());
+  check("★ 没记下设备的记录：不推，删掉", apns.length === legacy && !kv.store.has("expire:chan0001:legacy"));
+
+  // 直接调 deliver 的到期撤回（不经 cron）也只给认得它的设备
+  const direct = apns.length;
+  const d = await deliver(env, channel, [mixed], { id: "mix2", delete: "1", reason: "expired" }, { expiry: true });
+  check("★ deliver 的 expiry：旧版 App 的设备一律跳过", d.delivered === 1 && pushesTo(ipadToken, direct).length === 0 && pushesTo(me.devices[0].token, direct).length === 1);
+  const none = await deliver(env, channel, [me], { id: "mix3", delete: "1", reason: "expired" }, { expiry: true });
+  check("一台认得的都没有：一条都不推", none.delivered === 0 && apns.length === direct + 1);
+}
+
+console.log("\n★ 群里的到期撤回：只推给当初收到了、现在还在群里的人");
+{
+  const { env, kv, channel, recipients } = expiryEnv({ group: true });
+  const late = { id: "acct0003", secretHash: "x", channelIds: ["chan0001"], createdAt: 0, updatedAt: 0, devices: [{ token: "d".repeat(64), env: "sandbox", name: "后来的", addedAt: 0, supports: ["expiry"] }] };
+  kv.store.set("acct:acct0003", JSON.stringify(late));
+  const ownerToken = me.devices[0].token;
+  const memberToken = teammate.devices[0].token;
+  const lateToken = late.devices[0].token;
+
+  await deliver(env, channel, recipients, { body: "验证码 4", ttl: "600", id: "grp" });
+  check("前置：群主、成员两台都排上了", JSON.parse(kv.store.get("expire:chan0001:grp") ?? "[]").length === 2);
+  // 发出之后才有人加入
+  kv.store.set("chan:chan0001", JSON.stringify({ ...channel, memberIds: ["acct0002", "acct0003"] }));
+  const before = apns.length;
+  await runReminders(env, kv.meta.get("expire:chan0001:grp").at + 1000);
+  check("★ 群主、原来的成员收到到期撤回", pushesTo(ownerToken, before).length === 1 && pushesTo(memberToken, before).length === 1);
+  check("★ 之后才加入的成员没收到过这条，也收不到它的到期撤回", pushesTo(lateToken, before).length === 0);
+
+  // 发出之后成员被移出了群
+  const now = { ...channel, memberIds: ["acct0002", "acct0003"] };
+  await deliver(env, now, [...recipients, late], { body: "验证码 5", ttl: "600", id: "grp2" });
+  check("前置：三台都排上了", JSON.parse(kv.store.get("expire:chan0001:grp2") ?? "[]").length === 3);
+  kv.store.set("chan:chan0001", JSON.stringify({ ...channel, memberIds: ["acct0003"] }));
+  const removed = apns.length;
+  await runReminders(env, kv.meta.get("expire:chan0001:grp2").at + 1000);
+  check("★ 被移出的成员收不到", pushesTo(memberToken, removed).length === 0);
+  check("还在群里的照常收到", pushesTo(ownerToken, removed).length === 1 && pushesTo(lateToken, removed).length === 1);
+}
+
 console.log("\n★ 到期撤回每个通道最多 100 条");
 {
-  const { env, kv, channel, recipients } = makeEnv();
+  const { env, kv, channel, recipients } = expiryEnv();
   for (let i = 0; i < MAX_EXPIRIES_PER_CHANNEL; i++) await kv.put(`expire:chan0001:full${i}`, "", { metadata: { at: Date.now() + 3_600_000, sentAt: 1, channelId: "chan0001", messageId: `full${i}` } });
   const r = await deliver(env, channel, recipients, { body: "b", ttl: "3600", id: "over" });
   check("★ 满了：照常送达，不排，说明一声", r.delivered > 0 && !kv.store.has("expire:chan0001:over") && r.warnings.includes(EXPIRY_FULL), JSON.stringify(r.warnings));

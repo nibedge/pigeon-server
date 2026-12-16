@@ -504,6 +504,28 @@ console.log("\n★ 已经在账号里的设备重新登记（App 每次启动都
   check("★ 新设备的令牌已注销 → 400，账号里没加上", dead.status === 400 && dead.json?.message === INVALID_TOKEN, JSON.stringify(dead.json));
 }
 
+console.log("\n★ 登记时报的 supports：只留认得的，每次登记以这一次为准");
+{
+  const env = makeEnv();
+  const token = fakeToken("s");
+  const stored = (id) => JSON.parse(env.PIGEON_KV.store.get(`acct:${id}`)).devices.find((d) => d.token === token);
+  const made = await json(await handleCreateAccount(req("POST", "/account", {
+    body: { device_token: token, environment: "sandbox", device_name: "新版", supports: ["expiry", "telepathy", 3] },
+  }), env));
+  const a = made.json.data;
+  check("★ 新版 App 建号：记下 expiry，不认得的丢掉", made.status === 200 && JSON.stringify(stored(a.account_id)?.supports) === '["expiry"]', JSON.stringify(stored(a.account_id)));
+  const register = (body) => handleAddDevice(req("POST", `/account/${a.account_id}/devices`, {
+    secret: a.secret, body: { device_token: token, environment: "sandbox", device_name: "新版", ...body },
+  }), env, a.account_id).then(json);
+  check("★ 装回旧版 App（再登记时不报）：摘掉，不再给它推到期撤回", (await register({})).status === 200 && stored(a.account_id)?.supports === undefined, JSON.stringify(stored(a.account_id)));
+  await register({ supports: ["expiry"] });
+  check("★ 之前登记过的设备换上新版：下次启动静默登记时补上", JSON.stringify(stored(a.account_id)?.supports) === '["expiry"]', JSON.stringify(stored(a.account_id)));
+  await register({ supports: "expiry" });
+  check("不是数组的当没报", stored(a.account_id)?.supports === undefined, JSON.stringify(stored(a.account_id)));
+  const legacy = await create(env, fakeToken("t"));
+  check("旧版 App 建号：没有这个字段", JSON.parse(env.PIGEON_KV.store.get(`acct:${legacy.json.data.account_id}`)).devices[0].supports === undefined);
+}
+
 console.log("\n★ 没有 APNs 私钥（本地开发）：整段跳过");
 {
   const env = makeEnv({ APNS_KEY_P8: "" });

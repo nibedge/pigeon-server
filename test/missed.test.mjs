@@ -231,8 +231,10 @@ console.log("\n★ 撤回：存着的换成撤回记号");
   check("★ 撤回没送到也写记号：离线的手机更要靠它", stored().some((r) => r.payload.id === "z" && r.payload.delete === "1"));
 
   const expiring = makeEnv();
-  await deliver(expiring.env, expiring.channel, expiring.recipients, { id: "otp", delete: "1", reason: "expired" }, { expiry: true });
-  check("到期撤回不写记号（存着的那份本来就按到期时刻过期）", expiring.stored().length === 0);
+  // 到期撤回只推给认得它的设备（新版 App 登记时报了 expiry）
+  const newApp = expiring.recipients.map((a) => ({ ...a, devices: a.devices.map((d) => ({ ...d, supports: ["expiry"] })) }));
+  const expired = await deliver(expiring.env, expiring.channel, newApp, { id: "otp", delete: "1", reason: "expired" }, { expiry: true });
+  check("到期撤回不写记号（存着的那份本来就按到期时刻过期）", expired.delivered > 0 && expiring.stored().length === 0);
 }
 
 console.log("\n★ 每台设备最多留几条");

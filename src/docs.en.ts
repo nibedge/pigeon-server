@@ -57,7 +57,7 @@ Parameters can come from the path, query string, headers or request body (JSON o
 | \`copy\` | Text for one-tap copying. If omitted, the app can identify verification codes itself. |
 | \`autoCopy\` | \`1\`: automatically copy \`copy\` when expanding the notification or opening the app; without \`copy\`, the body is copied (newer app versions). Also accepted as \`automaticallyCopy\`. Groups never change members' clipboards; members get a copy button. |
 | \`isArchive\` | \`0\`: do not save to app history |
-| \`ttl\` | Lifetime in seconds (up to 30 days). When it expires, newer app versions remove the message from history and Notification Center (favorites are kept). For 5 minutes or longer, the server also pushes an expiry retraction so the Lock Screen copy disappears; older apps show “This message has expired”. If the phone is offline, the copy Apple holds for it is not delivered after the lifetime ends either. \`0\`: do not save to history. |
+| \`ttl\` | Lifetime in seconds (up to 30 days). When it expires, newer app versions remove the message from history and Notification Center (favorites and messages marked Later are kept). For 5 minutes or longer, the server also pushes an expiry retraction to the newer app versions that received the message, so the Lock Screen copy disappears too. Older app versions ignore \`ttl\` and keep the message. If the phone is offline, the copy Apple holds for it is not delivered after the lifetime ends either. \`0\`: do not save to history. |
 | \`id\` | Event identifier, up to 64 bytes. A new message with the same ID replaces the previous one. Also used for retraction, repeat reminders, Live Activities and receipts. |
 | \`status\` | \`firing\` / \`resolved\`: mark the same \`id\` as active or recovered; the app calculates its duration |
 | \`repeat\` | Repeat every 5–60 minutes until acknowledged, for at most one hour. See [repeat reminders](#repeat). |
@@ -249,7 +249,7 @@ Where Pigeon may differ from the tool you used before:
 | \`level=critical\` | Delivered as time-sensitive until Apple grants Critical Alerts; \`warnings\` says so |
 | \`sound\` | [Built-in sound](#sounds) names. Common sound names from other tools (\`alarm\`, \`bell\`, \`glass\`, \`minuet\`…) play the closest built-in sound; see [Sounds](#sounds) for the mapping. Other names the phone doesn't have play the default sound with a note in \`warnings\`. \`silence\`, \`silent\` and \`mute\` are silent |
 | \`soundUrl\` | Newer app versions download it as the notification sound |
-| \`ttl\` | Lifetime: removed from history when it expires; for 5 minutes or longer, the Lock Screen copy is retracted too |
+| \`ttl\` | Lifetime: newer app versions remove it from history when it expires, and for 5 minutes or longer the Lock Screen copy is retracted too; older app versions keep it |
 | \`action\` | \`none\` only opens the app; \`alert\` opens the message with copy and share (newer app versions) |
 | \`autoCopy\`, \`automaticallyCopy\` | Automatic copy; without \`copy\`, the body is copied |
 | \`markdown\` | Plain text on the Lock Screen, formatted in the app |

@@ -1795,6 +1795,9 @@ export function upsertDevice(account: Account, device: Device, options: { renew?
     // 同一台设备重装后可能换了环境（debug 包 → TestFlight），以本次申报为准
     existing.env = device.env;
     existing.name = device.name;
+    // 认得哪些推送也以本次申报为准：新版 App 每次启动都来登记，之前登记过的设备这时补上；装回旧版的不再报，跟着摘掉
+    if (device.supports?.length) existing.supports = device.supports;
+    else delete existing.supports;
     if (options.renew) existing.addedAt = Math.max(existing.addedAt ?? 0, device.addedAt);
   } else {
     account.devices.push(device);

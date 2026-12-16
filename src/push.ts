@@ -1205,8 +1205,13 @@ export interface DeliverOptions {
    * 没给（cron、测试）就当场等它做完
    */
   defer?: (work: Promise<unknown>) => void;
-  /** ttl 到期的撤回（见 runExpiries）：到期记录由 cron 自己删，这里不再去读一遍 */
+  /**
+   * ttl 到期的撤回（见 runExpiries）：到期记录由 cron 自己删，这里不再去读一遍。
+   * 只推给认得它的设备（Device.supports 里有 expiry）
+   */
   expiry?: boolean;
+  /** 到期撤回再只推给其中的这几台（推送令牌）：当初收到了原消息的（见 runExpiries） */
+  expiryDevices?: ReadonlySet<string>;
 }
 
 /** 回应之后再做；没有 defer 就当场做完。出错只记日志：统计这类事不能连累推送本身 */
@@ -1496,6 +1501,8 @@ async function deliverInternal(
     channel = await authorizeDelivery(env, channel, options);
     recipients = await eligibleRecipients(env, channel, recipients);
   }
+  // 到期撤回：旧版 App 认不得，只推给报了 expiry 的、当初收到了原消息的那几台（见 runExpiries）
+  if (options.expiry) recipients = expiryRecipients(recipients, options.expiryDevices);
   const targets = targetsOf(recipients);
   if (targets.length === 0) return { results: [], delivered: 0 };
   if (retraction && incoming.id) return retract(env, channel, recipients, targets, incoming, incoming.id, sentAt, options);
@@ -1697,8 +1704,18 @@ async function deliverInternal(
   // 带了 ttl：到点由 cron 推一条到期撤回，锁屏上的这条不必等人打开 App 才消失（见 runExpiries）。
   // 太短的（cron 5 分钟一轮赶不上）和当不了折叠标识的长 id 只靠手机自己按 expires 清理
   if (expiresAt !== undefined && !options.reminder && delivered > 0 && headers["apns-collapse-id"] && expiresAt - sentAt >= EXPIRY_MIN_SECONDS * 1000) {
-    const scheduled = await scheduleExpiry(env, channel, messageId, expiresAt, sentAt);
-    if (scheduled === "full") warnings.push(EXPIRY_FULL);
+    // 记下这一次真送到了、认得到期撤回的设备，到点只推给它们：之后才加入的成员没收到过这条，旧版 App 认不得到期撤回
+    const sentTo = new Map(batches.flatMap((batch) => batch.targets.map((t) => [t.device.token, t.device] as const)));
+    const reached = results.filter((r) => r.status === 200).map((r) => sentTo.get(r.deviceToken))
+      .filter((device): device is Device => device !== undefined && knowsExpiry(device));
+    if (reached.length > 0) {
+      const devices = [...new Set(await Promise.all(reached.map((device) => expiryDeviceRef(device.token))))];
+      const scheduled = await scheduleExpiry(env, channel, messageId, expiresAt, sentAt, devices);
+      if (scheduled === "full") warnings.push(EXPIRY_FULL);
+    } else if (incoming.id) {
+      // 一台都没有：同一个 id 之前排下的那一版也作废，不然到点会把这一版撤掉
+      await cancelExpiry(env, channel.id, messageId);
+    }
   }
   return report;
 }
@@ -2347,11 +2364,15 @@ export async function runReminders(raw: Env, now: number = Date.now()): Promise<
 
 /**
  * 带 ttl 的消息到期时，由服务端推一条到期撤回把锁屏、通知中心里的那条换掉（payload 带 reason=expired，
- * 新版 App 直接拿掉它、从历史里删掉；旧版 App 看到的是「此消息已过期」）。验证码这类东西到点就消失，
- * 不必等人打开 App。
+ * 新版 App 直接拿掉它、从历史里删掉，收藏的、稍后处理的留着）。验证码这类东西到点就消失，不必等人打开 App。
  *
- * 每条一个键 `expire:{通道 id}:{消息 id}`，值为空，到期时刻、发出时刻都在 metadata 里 —— 只有 id 和时刻，不存任何内容。
- * cron 5 分钟一轮，比这更短的 ttl 赶不上，只靠手机按 payload 里的 expires 自己清理。
+ * 只推给当初真收到了这条、并且登记时报了认得到期撤回的设备（Device.supports 里有 expiry），到点还得仍是这个通道的接收者：
+ * - 旧版 App（1.1 (155) 及更早）不认 ttl，也认不得 reason=expired —— 推给它会被当成发送方撤回，显示「此消息已撤回」，
+ *   连收藏的、稍后处理的一起从历史里删掉、提醒也取消。所以一条都不给它推：在它那里 ttl 不起作用，这条照常留着
+ * - 之后才加入的成员没收到过原消息，退出、被移出的成员不再是接收者，都不推
+ *
+ * 每条一个键 `expire:{通道 id}:{消息 id}`，到期时刻、发出时刻在 metadata 里；值是收到了的那几台设备的摘要（见 expiryDeviceRef），
+ * 不存任何内容。一台认得它的设备都没送到就不排。cron 5 分钟一轮，比这更短的 ttl 赶不上，只靠手机按 payload 里的 expires 自己清理。
  */
 const EXPIRE = "expire:";
 /** 到期撤回最短的 ttl（秒）：cron 5 分钟一轮 */
@@ -2380,13 +2401,41 @@ function expiryKey(channelId: string, messageId: string): string {
   return `${EXPIRE}${channelId}:${messageId}`;
 }
 
-/** 排上到期撤回。满额返回 full；写不进去返回 error（不抛：消息已经送到了，手机自己也会按 expires 清理） */
+/** 这台设备认得到期撤回（登记时报了 expiry，见 routes/account.ts DEVICE_FEATURES） */
+export function knowsExpiry(device: Pick<Device, "supports">): boolean {
+  return device.supports?.includes("expiry") === true;
+}
+
+/** 到期记录里的设备只以推送令牌的摘要出现：16 个十六进制字符，一个群几十台设备也只有几百字节 */
+async function expiryDeviceRef(token: string): Promise<string> {
+  return (await sha256(`expire\n${token}`)).slice(0, 16);
+}
+
+/** 到期记录的值：收到了这条的设备摘要。读不出来（不该有）就当没有，一台都不推 */
+function expiryDevicesOf(value: string | null): Set<string> {
+  try {
+    const parsed: unknown = JSON.parse(value ?? "");
+    return new Set(Array.isArray(parsed) ? parsed.filter((ref): ref is string => typeof ref === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+/** 到期撤回的接收者：每人只留认得它的设备，给了 only 的再只留其中的；一台不剩的人去掉 */
+function expiryRecipients(recipients: Account[], only?: ReadonlySet<string>): Account[] {
+  return recipients
+    .map((account) => ({ ...account, devices: account.devices.filter((d) => knowsExpiry(d) && (!only || only.has(d.token))) }))
+    .filter((account) => account.devices.length > 0);
+}
+
+/** 排上到期撤回，devices 是这一次送到了的、认得它的设备摘要。满额返回 full；写不进去返回 error（不抛：消息已经送到了，手机自己也会按 expires 清理） */
 async function scheduleExpiry(
   env: Env,
   channel: Channel,
   messageId: string,
   at: number,
   sentAt: number,
+  devices: string[],
   now = Date.now(),
 ): Promise<"ok" | "full" | "error"> {
   const key = expiryKey(channel.id, messageId);
@@ -2398,7 +2447,7 @@ async function scheduleExpiry(
       at, sentAt, channelId: channel.id, messageId,
       ...(env.SECURITY ? { scope: isGroupChannel(channel) ? "group" as const : "personal" as const } : {}),
     };
-    await env.PIGEON_KV.put(key, "", { expirationTtl: Math.max(60, Math.ceil((at - now) / 1000) + EXPIRY_TTL_MARGIN_SECONDS), metadata });
+    await env.PIGEON_KV.put(key, JSON.stringify(devices), { expirationTtl: Math.max(60, Math.ceil((at - now) / 1000) + EXPIRY_TTL_MARGIN_SECONDS), metadata });
     return "ok";
   } catch {
     return "error";
@@ -2420,7 +2469,8 @@ export async function cancelExpiry(env: Env, channelId: string, messageId: strin
 /**
  * cron（补发提醒那一轮，见 runReminders）：把到期了的消息挨个撤回。和补发一样按 metadata 挑到点的、最早的先做，
  * 数着子请求，快用完就顺延到下一轮。APNs 没接的留到下一轮再试，最多试一小时。
- * 通道没了、停用了的直接删掉记录：没有人可推，也不该再推
+ * 通道没了、停用了的直接删掉记录：没有人可推，也不该再推。
+ * 只推给记录里的设备（当初收到了、认得到期撤回的），并且现在还挂在这个通道的接收者账号上；一台不剩也删掉记录
  */
 export async function runExpiries(env: Env, used: () => number, report: ReminderReport, now: number = Date.now()): Promise<void> {
   let due: { name: string; meta: ExpiryMeta }[];
@@ -2456,7 +2506,20 @@ export async function runExpiries(env: Env, used: () => number, report: Reminder
         report.expiryDeferred += due.length - i;
         break;
       }
-      const recipients = await recipientsOf(env, channel);
+      // 接收者按现在的算（退出、被移出的不推），设备只留记录里的：之后才加入的成员、旧版 App 不推
+      const recorded = expiryDevicesOf(fresh.value);
+      const current = await recipientsOf(env, channel);
+      const devices = new Set<string>();
+      for (const account of current) {
+        for (const device of account.devices) {
+          if (knowsExpiry(device) && recorded.has(await expiryDeviceRef(device.token))) devices.add(device.token);
+        }
+      }
+      if (devices.size === 0) {
+        await env.PIGEON_KV.delete(name);
+        continue;
+      }
+      const recipients = expiryRecipients(current, devices);
       if (!first && used() + deliveryCost(recipients) + 1 > REMINDER_LIMIT) {
         report.expiryDeferred += due.length - i;
         break;
@@ -2464,6 +2527,7 @@ export async function runExpiries(env: Env, used: () => number, report: Reminder
       done += 1;
       const delivery = await deliver(env, channel, recipients, { id: meta.messageId, delete: "1", reason: "expired" }, {
         expiry: true,
+        expiryDevices: devices,
         ...(env.SECURITY ? { credentialScope: meta.scope ?? "personal" } : {}),
       });
       if (failedTransiently(delivery) && now - meta.at < EXPIRY_RETRY_MS) continue;

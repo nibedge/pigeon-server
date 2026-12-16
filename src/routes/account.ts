@@ -100,7 +100,16 @@ interface DeviceInput {
   device_token?: string;
   environment?: string;
   device_name?: string;
+  /** 这一版 App 认得的推送（见 DEVICE_FEATURES）。旧版 App 不带 */
+  supports?: unknown;
 }
+
+/**
+ * 登记设备时 App 可以报的、旧版 App 不认得的推送（Device.supports）。别的一律不存：
+ * - expiry：到期撤回（reason=expired）。认得它的 App 到点只拿掉过期的，收藏的、稍后处理的留着；
+ *   1.1 (155) 把它当成发送方撤回，连收藏的一起删，所以只推给报了它的设备（见 push.ts runExpiries）
+ */
+export const DEVICE_FEATURES = ["expiry"] as const;
 
 function parseDevice(input: DeviceInput): Device | string {
   const token = (input.device_token ?? "").trim();
@@ -114,7 +123,9 @@ function parseDevice(input: DeviceInput): Device | string {
   const env: ApnsEnv =
     (input.environment ?? "").toLowerCase() === "sandbox" ? "sandbox" : "production";
   const name = (input.device_name ?? "").trim().slice(0, 40) || "未命名设备";
-  return { token, env, name, addedAt: Date.now() };
+  const declared = Array.isArray(input.supports) ? input.supports : [];
+  const supports: string[] = DEVICE_FEATURES.filter((feature) => declared.includes(feature));
+  return { token, env, name, addedAt: Date.now(), ...(supports.length > 0 ? { supports } : {}) };
 }
 
 /**

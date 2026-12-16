@@ -73,8 +73,8 @@ function fixture(extra: Partial<SecurityServiceOptions> = {}) {
   async function verified(id: string, phone = "13000000001") {
     assert.equal((await scoped(id, undefined, { identity_token: await proof(id, phone) })).status, 200);
   }
-  async function anonymous() {
-    const result = await createAccount(env, { token: randomBytes(32).toString("hex"), env: "sandbox", name: "Synthetic boundary device", addedAt: now });
+  async function anonymous(supports?: string[]) {
+    const result = await createAccount(env, { token: randomBytes(32).toString("hex"), env: "sandbox", name: "Synthetic boundary device", addedAt: now, ...(supports ? { supports } : {}) });
     await security.createAnonymousAccount(result.account.id, context()); return result;
   }
   return { security, kv, env, events, calls, pushedTokens, context, scoped, legacy, start, proof, verified, anonymous,
@@ -411,6 +411,33 @@ test("a personal repeat stops after group promotion and never expands its origin
     const result = await runReminders(f.env, stored.nextAt + 1);
     assert.equal(result.sent, 0); assert.equal(result.stopped, 1); assert.equal(result.errors, 0);
     assert.equal(f.pushedTokens.length, 1); assert.equal(await f.kv.get(`repeat:${personal.id}:personal-repeat`), null);
+  } finally { f.close(); }
+});
+
+// 到期撤回只推给当初收到了原消息、报了 expiry 的设备：旧版 App 当它是发送方撤回，之后才加入、已被移出的成员不推
+test("a group expiry retraction reaches only the declared devices that received the message and are still members", async () => {
+  const f = fixture();
+  try {
+    const owner = await f.anonymous(["expiry"]), member = await f.anonymous(["expiry"]), removed = await f.anonymous(["expiry"]);
+    const legacy = await f.anonymous(), late = await f.anonymous(["expiry"]);
+    const people = [owner, member, removed, legacy, late];
+    for (const [i, person] of people.entries()) await f.verified(person.account.id, `1300000000${i + 1}`);
+    let group = (await getChannel(f.env, owner.account.channelIds[0]!))!;
+    await promoteGroupChannel(f.env, group);
+    for (const person of [member, removed, legacy]) { group = (await getChannel(f.env, group.id))!; await joinChannel(f.env, group, person.account); }
+    group = (await getChannel(f.env, group.id))!;
+    const first = await deliver(f.env, group, [owner.account, member.account, removed.account, legacy.account], { title: "Synthetic expiring code", id: "otp", ttl: "600" });
+    assert.equal(first.delivered, 4);
+    const stored = await f.kv.getWithMetadata<{ at: number; scope?: string }>(`expire:${group.id}:otp`);
+    assert.ok(stored.metadata); assert.equal(stored.metadata.scope, "group");
+    assert.equal((JSON.parse(String(stored.value)) as string[]).length, 3, "the legacy device is not recorded");
+    group = (await getChannel(f.env, group.id))!; await joinChannel(f.env, group, late.account);
+    group = (await getChannel(f.env, group.id))!; group.memberIds = group.memberIds.filter(id => id !== removed.account.id); await putChannel(f.env, group);
+    const before = f.pushedTokens.length;
+    const result = await runReminders(f.env, stored.metadata.at + 1000);
+    assert.equal(result.errors, 0); assert.equal(result.expired, 1);
+    assert.deepEqual(f.pushedTokens.slice(before).sort(), [owner.account.devices[0]!.token, member.account.devices[0]!.token].sort());
+    assert.equal(await f.kv.get(`expire:${group.id}:otp`), null);
   } finally { f.close(); }
 });
 

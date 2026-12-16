@@ -84,6 +84,12 @@ export interface Device {
    * App 回到前台时取回离线期间漏掉的（见 missed.ts）。新版 App 按设置开关；旧 App 从不登记，没有这个字段
    */
   missed?: number;
+  /**
+   * 这台设备上的 App 认得的、旧版 App 不认得的推送：登记时 App 报的 supports，只留认识的几项（见 routes/account.ts DEVICE_FEATURES），
+   * 每次登记以这一次为准。眼下只有 expiry：到期撤回（reason=expired，见 push.ts runExpiries）。
+   * 1.1 (155) 及更早的 App 不报，没有这个字段 —— 它们把到期撤回当成发送方撤回，连收藏的、稍后处理的一起删，所以不给它们推
+   */
+  supports?: string[];
 }
 
 /**
@@ -315,7 +321,8 @@ export interface PushParams {
   isArchive?: string;
   /**
    * 这条消息的有效期（秒）。payload 里换算成到期时刻 expires（Unix 秒）：新版 App 到点从历史和通知中心删掉；
-   * 带 id、5 分钟以上的，服务端到点再推一条到期撤回（见 push.ts runExpiries）。≤ 0 = 不存进历史。最长 30 天
+   * 5 分钟以上的，服务端到点再推一条到期撤回，只推给当初收到了、认得它的新版 App（见 push.ts runExpiries）；
+   * 旧版 App 不认 ttl，这条照常留着。≤ 0 = 不存进历史。最长 30 天
    */
   ttl?: string;
   /** 点击跳转的 URL */

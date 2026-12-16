@@ -162,7 +162,7 @@ ${operator}<h2>What we store</h2>
     </tr>
     <tr>
       <td><strong>Expiry retractions (optional)</strong></td>
-      <td>If the sender gives a message a lifetime (<code>ttl</code>), the server records the channel ID, message ID, and expiry time so it can push a retraction that removes the notification from the Lock Screen and Notification Center when it expires. Only these fields are stored, not the title or body. Deleted once the retraction is sent, or when a newer version of the same ID is pushed or retracted. Lifetimes are capped at 30 days, and the record is kept at most 1 extra day.</td>
+      <td>If the sender gives a message a lifetime (<code>ttl</code>), the server records the channel ID, message ID, expiry time, and which devices received the message (only a digest of each device's push token) so it can push those devices a retraction that removes the notification from the Lock Screen and Notification Center when it expires. Only these fields are stored, not the title or body. Deleted once the retraction is sent, or when a newer version of the same ID is pushed or retracted. Lifetimes are capped at 30 days, and the record is kept at most 1 extra day.</td>
     </tr>
     <tr>
       <td><strong>Deduplication hashes (optional)</strong></td>
