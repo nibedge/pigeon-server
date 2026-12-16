@@ -18,13 +18,13 @@ export function rememberRecord<T extends object>(env: Env, record: T, existed = 
 }
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const setFields = new Set(["channelIds", "memberIds", "banned", "invites", "devices", "blocked"]);
+const setFields = new Set(["channelIds", "memberIds", "banned", "invites", "devices", "wrists", "blocked"]);
 function merge(before: unknown, changed: unknown, latest: unknown, field = ""): unknown {
   if (field === "scope" && latest === "group") return "group";
   if (field === "invitesRevokedAt" && typeof latest === "number" && typeof changed === "number") return Math.max(latest, changed);
   if (equal(before, changed)) return latest;
   if (setFields.has(field) && (before === undefined || Array.isArray(before)) && Array.isArray(changed) && (latest === undefined || Array.isArray(latest))) {
-    const key = (value: unknown) => object(value) && ["invites", "devices", "blocked"].includes(field) ? String(value[field === "invites" ? "code" : field === "devices" ? "token" : "id"]) : JSON.stringify(value);
+    const key = (value: unknown) => object(value) && ["invites", "devices", "wrists", "blocked"].includes(field) ? String(value[field === "invites" ? "code" : field === "devices" || field === "wrists" ? "token" : "id"]) : JSON.stringify(value);
     const original = new Map((before ?? []).map(value => [key(value), value])); const edits = new Map(changed.map(value => [key(value), value]));
     const previous = new Set(original.keys()); const desired = new Set(edits.keys());
     const result = (latest ?? []).filter(value => !previous.has(key(value)) || desired.has(key(value))).map(value => previous.has(key(value)) && desired.has(key(value)) ? merge(original.get(key(value)), edits.get(key(value)), value) : value);

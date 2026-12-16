@@ -78,7 +78,7 @@ ${pageMeta(host, "/support", "Help & Support — Pigeon", "Help with notificatio
 <p>Turn off “Save to History” in that channel’s My Settings, or turn it off for every channel under Settings → Message History. Notifications still appear and verification codes are still recognized; messages just aren’t saved to this phone’s history. A push sent with <code>isArchive=0</code> isn’t saved either.</p>
 
 <h3>Are pushes rate limited?</h3>
-<p>Yes. To keep runaway scripts from flooding your notifications, each channel alerts normally for the first 60 messages in a minute; further messages are delivered silently (no sound, screen stays off, still in Notification Center and history). Beyond 300 a minute, requests receive <code>429</code>; try again after a minute.</p>
+<p>Yes. To keep runaway scripts from flooding your notifications, each channel alerts normally for about 60 messages a minute; further messages are delivered silently (no sound, screen stays off, still in Notification Center and history, not dropped). Beyond about 300 a minute, requests receive <code>429</code>; try again after a minute. For bursty sources such as SMS forwarding, turn on High-Volume in your own personal channel's settings: about 300 alert normally and up to about 1,200 are delivered silently. Groups cannot use it. We never block your IP for sending errors.</p>
 
 <h3>Can I host my own server?</h3>
 <p>The server is <a href="${SOURCE_URL}">open source</a> and can be deployed for research or auditing. However, iOS pushes must be signed with the App developer's key. The official Pigeon App only receives pushes from ${site}; a server deployed by someone else cannot push to it. Use end-to-end encryption if you do not want the server to see your content.</p>

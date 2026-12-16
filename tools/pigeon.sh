@@ -15,6 +15,10 @@
 # 或整个推送地址都行，在 Pigeon App 的通道设置里复制。key 经标准输入交给 curl，不出现在命令行参数里（别人用 ps 看不到）。
 # 自建或测试时用 PIGEON_SERVER 换服务器地址（默认 https://nfo.im）。
 #
+# 备用入口：官方服务开通了备用入口（同一套服务的另一个域名）时，主地址在请求发出去之前就失败
+# （域名解析不了、连不上、TLS 没建立、连接超时）自动换备用入口再发一次；服务端回了 4xx、5xx 不换。
+# 自建的服务可以用 PIGEON_SERVER_FALLBACK 指定自己的备用地址（只写到域名）。
+#
 # 端到端加密：设了通道加密密钥（环境变量 PIGEON_E2E_KEY，或者文件 ~/.config/pigeon/e2e-key 的第一行，
 # 在 App 的「通道设置 → 端到端加密」里复制），标题、正文、链接就在这台机器上加密好再发，服务器只经手密文。
 # 加密用这台机器上的 node；没有 node 用 python3（要装 cryptography 库）。两样都没有就报错，不会悄悄发明文。
@@ -25,6 +29,11 @@
 set -u
 
 SERVER=${PIGEON_SERVER:-https://nfo.im}
+
+# 官方国际服务的主地址和备用入口（服务端 src/entrances.ts、pigeon-send.mjs、App 里各写同一个值）。
+# 备用入口还没开通时是空的：什么都不换
+OFFICIAL_ORIGIN=https://nfo.im
+OFFICIAL_BACKUP=
 
 say() { printf 'pigeon：%s\n' "$1" >&2; }
 die() { say "$1"; exit "${2:-2}"; }
@@ -121,36 +130,104 @@ deliver() {
     die "加了 --encrypt，但没有加密密钥：设环境变量 PIGEON_E2E_KEY，或者写进 ~/.config/pigeon/e2e-key（在 App 的「通道设置 → 端到端加密」里复制）"
   fi
 
-  out=$(
-    {
-      printf 'url = "%s"\n' "$(quote "$target")"
-      [ -z "$auth" ] || printf 'header = "Authorization: Bearer %s"\n' "$auth"
-      printf 'header = "User-Agent: pigeon.sh/1"\n'
-      if [ -n "$sealed" ]; then
-        field ciphertext "$(printf '%s\n' "$sealed" | sed -n '1p')"
-        field iv "$(printf '%s\n' "$sealed" | sed -n '2p')"
-      else
-        field title "$1"
-        field body "$2"
-        field url "$opt_url"
-      fi
-      field level "$opt_level"
-      field id "$opt_id"
-      field group "$opt_group"
-      field sound "$opt_sound"
-      field repeat "$opt_repeat"
-      field status "$opt_status"
-      printf 'silent\nshow-error\nmax-time = 20\nretry = 2\n'
-      printf 'write-out = "\\n%%{http_code}"\n'
-    } | curl --config - 2>&1
-  )
-  code=$(printf '%s\n' "$out" | tail -n 1)
+  find_fallback "$target"
+  if [ -z "$fallback" ]; then
+    out=$(curl_config "$target" "$1" "$2" | curl --config - 2>&1)
+  else
+    # 有备用入口：主地址先只试一次，curl 自己不重试。curl 重试时只报最后一次的用时 —— 前一次已经发出去、
+    # 等回应超时，后一次连接超时，看上去就成了「没发出去」，再换备用入口就把同一条推了两遍；连不上时也不必先白等三轮
+    out=$(curl_config "$target" "$1" "$2" 0 | curl --config - 2>&1)
+    rc=$?
+    if not_sent "$rc" "$out"; then
+      # 主地址在请求发出去之前就失败了：换备用入口再发一次（照常重试）。连上了才出错的不换，免得同一条推两遍
+      fallback_host=${fallback#*://}
+      say "主地址连不上，换备用入口 ${fallback_host%%/*} 再发一次"
+      out=$(curl_config "$fallback" "$1" "$2" | curl --config - 2>&1)
+    elif transient "$rc" "$out"; then
+      # 主地址回了 408、429、5xx，或者发出去之后等回应超时：和没有备用入口时一样在主地址上再试两次，不换入口
+      sleep 1
+      out=$(curl_config "$target" "$1" "$2" 1 | curl --config - 2>&1)
+    fi
+  fi
+  code=$(printf '%s\n' "$out" | tail -n 1 | cut -d ' ' -f 1)
   case $code in
     2??) return 0 ;;
   esac
   reason=$(printf '%s\n' "$out" | sed -n 's/.*"message":"\([^"]*\)".*/\1/p' | head -n 1)
   [ -n "$reason" ] || reason=$(printf '%s\n' "$out" | sed '$d' | head -n 3)
   say "推送失败（HTTP ${code:-?}）：${reason:-没有回应}"
+  return 1
+}
+
+# curl 的配置：$1 地址、$2 标题、$3 正文、$4 curl 自己重试几次（不写是 2），另加各个选项（deliver 里定好的 auth、sealed）。
+# 最后一行写出「状态码 开始传输前用了几秒」：没连上时后者是 0，用来分辨是不是连接超时（见 not_sent）
+curl_config() {
+  printf 'url = "%s"\n' "$(quote "$1")"
+  [ -z "$auth" ] || printf 'header = "Authorization: Bearer %s"\n' "$auth"
+  printf 'header = "User-Agent: pigeon.sh/1"\n'
+  if [ -n "$sealed" ]; then
+    field ciphertext "$(printf '%s\n' "$sealed" | sed -n '1p')"
+    field iv "$(printf '%s\n' "$sealed" | sed -n '2p')"
+  else
+    field title "$2"
+    field body "$3"
+    field url "$opt_url"
+  fi
+  field level "$opt_level"
+  field id "$opt_id"
+  field group "$opt_group"
+  field sound "$opt_sound"
+  field repeat "$opt_repeat"
+  field status "$opt_status"
+  printf 'silent\nshow-error\nconnect-timeout = 10\nmax-time = 20\nretry = %s\n' "${4:-2}"
+  printf 'write-out = "\\n%%{http_code} %%{time_pretransfer}"\n'
+}
+
+# ── 备用入口 ─────────────────────────────────────────────────────────
+
+# 推送地址（$1）在备用入口上的那一份，放进 fallback：只换开头的来源，路径照旧。
+# PIGEON_SERVER_FALLBACK 指定了就用它（自建、测试用）；没指定的只有官方主地址才有。都没有时 fallback 为空
+find_fallback() {
+  fallback=""
+  fb_rest=${1#*://}
+  fb_origin="${1%%://*}://${fb_rest%%/*}"
+  fb_path=${fb_rest#"${fb_rest%%/*}"}
+  fb_base=${PIGEON_SERVER_FALLBACK:-}
+  if [ -z "$fb_base" ] && [ "$fb_origin" = "$OFFICIAL_ORIGIN" ]; then fb_base=$OFFICIAL_BACKUP; fi
+  [ -n "$fb_base" ] || return 0
+  fb_base=${fb_base%/}
+  # 推送 key 会随请求发出去：备用地址也只走 https（本机测试除外）
+  case $fb_base in
+    https://* | http://127.0.0.1 | http://127.0.0.1:* | http://localhost | http://localhost:*) ;;
+    *) die "PIGEON_SERVER_FALLBACK 要用 https（只写到域名）：推送 key 会随请求发出去" ;;
+  esac
+  [ "$fb_base" != "$fb_origin" ] || return 0
+  fallback="$fb_base$fb_path"
+}
+
+# curl 的退出码（$1）和输出（$2）说明请求没发出去：域名解析不了（6）、连不上（7）、TLS 没建立（35）、证书不对（51、60），
+# 或者连接超时（28，且开始传输前的用时是 0）。等回应时超时、连上以后才断的不算：服务端可能已经收下了
+not_sent() {
+  case $1 in
+    6 | 7 | 35 | 51 | 60) return 0 ;;
+    28)
+      pretransfer=$(printf '%s\n' "$2" | tail -n 1 | cut -d ' ' -f 2)
+      case $pretransfer in
+        *[1-9]*) return 1 ;;
+        *) return 0 ;;
+      esac
+      ;;
+  esac
+  return 1
+}
+
+# curl 的 --retry 自己会重试的那几种：超时（28），或者 HTTP 408、429、500、502、503、504。
+# $1 退出码，$2 输出（最后一行是「状态码 用时」）
+transient() {
+  [ "$1" = 28 ] && return 0
+  case $(printf '%s\n' "$2" | tail -n 1 | cut -d ' ' -f 1) in
+    408 | 429 | 500 | 502 | 503 | 504) return 0 ;;
+  esac
   return 1
 }
 

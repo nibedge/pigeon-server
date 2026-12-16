@@ -11,6 +11,7 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { collapseOf } from "./collapse.mjs";
+import { locProblems } from "./serverloc.mjs";
 import { build } from "esbuild";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -157,6 +158,8 @@ const selftest = (body, who = A) => call("POST", `/account/${who.id}/selftest`, 
   check("★ 测试通知带 selftest = nonce、sent_at", alert?.payload.selftest === d.nonce && alert?.payload.sent_at === d.sent_at, JSON.stringify(alert?.payload));
   check("★ 不进历史（isarchive=0，老版 App 也认）、静默、不带声音", alert?.payload.isarchive === "0" && alert?.payload.aps["interruption-level"] === "passive" && alert?.payload.aps.sound === undefined);
   check("不挂在任何通道上", alert && !("channel_id" in alert.payload) && !("ack_sig" in alert.payload));
+  check("★ 标题、正文带本地化的键，填好和原文一字不差（serverloc.mjs）", alert?.payload.aps.alert["title-loc-key"] === "通知体检" &&
+    typeof alert?.payload.aps.alert["loc-key"] === "string" && locProblems(alert?.payload).length === 0, JSON.stringify([alert?.payload.aps.alert, locProblems(alert?.payload)]));
   check("★ 立即送达、折叠成一条、10 分钟后作废", alert?.headers["apns-priority"] === "10" && alert?.headers["apns-collapse-id"] === "pigeon-selftest" && alert?.headers["apns-expiration"] === String(Math.floor(d.expires_at / 1000)), JSON.stringify(alert?.headers));
   check("★ 探测是后台推送，不显示", probe?.payload.probe === "1" && probe?.headers["apns-push-type"] === "background" && probe?.payload.aps["content-available"] === 1, JSON.stringify(probe));
   const stored = await kv.get(`selftest:${A.id}:${d.nonce}`, "json");
@@ -260,6 +263,8 @@ let drill;
   check("★ 走真告警的字段：id、firing、repeat、认领凭据、通道", p.id === d.nonce && p.status === "firing" && p.repeat === "5" && typeof p.ack_sig === "string" && p.channel_id === A.channel, JSON.stringify(p));
   check("★ 带 selftest（NSE 记送达时刻），不进历史", p.selftest === d.nonce && p.isarchive === "0");
   check("按 id 折叠：补发原地替换", sent[0]?.headers["apns-collapse-id"] === collapseOf(p.channel_id, d.nonce));
+  check("★ 演练的标题、正文带键，填好和原文一字不差（serverloc.mjs）", p.aps.alert?.["title-loc-key"] === "告警演练" && locProblems(p).length === 0,
+    JSON.stringify([p.aps.alert, locProblems(p)]));
 
   const record = await kv.get(`repeat:${A.channel}:${d.nonce}`, "json");
   check("★ 重复提醒排上了：一分钟后第一次，截止在那之后 4 分钟", record?.nextAt === d.sent_at + 60_000 && record?.until === d.sent_at + 300_000 && record?.every === 5, JSON.stringify(record));
@@ -275,6 +280,8 @@ let drill;
   const reminders = since(due);
   check("★ 到点那一轮补发一次，两台设备都响", reminders.length === 2 && reminders.every((a) => a.payload.id === d.nonce), JSON.stringify(reminders.map((a) => a.payload.reminder)));
   check("★ 补发标着「第 2 次」、沿用原来的发出时刻", reminders[0]?.payload.reminder === "2" && reminders[0]?.payload.sent_at === d.sent_at);
+  check("补发照样带键（存下的参数里有 loc）", reminders[0]?.payload.aps.alert?.["title-loc-key"] === "告警演练" && locProblems(reminders[0]?.payload).length === 0,
+    JSON.stringify([reminders[0]?.payload.aps.alert, locProblems(reminders[0]?.payload)]));
   check("★ 补完一次就结束：记录和名额都删了", (await kv.get(`repeat:${A.channel}:${d.nonce}`)) === null && ![...kv.store.keys()].some((k) => k.startsWith(`rptslot:${A.id}:`)));
   const later = apns.length;
   await reminderCron(remindAt + 5 * 60_000);
@@ -289,6 +296,8 @@ let drill;
   const p = sent[0]?.payload ?? { aps: {} };
   check("★ 推「已恢复」：同一个 id、resolved、普通级别", sent.length === 2 && p.id === drill.nonce && p.status === "resolved" && p.aps["interruption-level"] === "active", JSON.stringify(p));
   check("「已恢复」也带 selftest、不进历史", p.selftest === drill.nonce && p.isarchive === "0");
+  check("★ 「演练结束」带键，填好和原文一字不差（serverloc.mjs）", p.aps.alert?.["title-loc-key"] === "演练结束" && locProblems(p).length === 0,
+    JSON.stringify([p.aps.alert, locProblems(p)]));
   check("「已恢复」不带重复提醒", !("repeat" in p));
   const again = await selftest({ drill_resolve: drill.nonce });
   check("★ 重复收尾：不再推，回第一次收尾的时刻", again.status === 200 && again.data?.drill?.already_resolved === true && again.data?.drill?.resolved_at === d.drill?.resolved_at && apns.length === mark + 2);

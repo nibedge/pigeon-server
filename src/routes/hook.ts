@@ -3,10 +3,13 @@ import { explainFailures } from "../apns";
 import { BodyTooLarge, bodyTooLarge, declaredTooLarge, MAX_HOOK_BODY_BYTES, readBody } from "../body";
 import { contentRejection } from "../contentfilter";
 import { clearAck } from "../db";
+import { publicOrigin } from "../entrances";
 import { suspensionRejection } from "../policy";
 import {
+  advertisedLimits,
   allowKeyMiss,
   pushGate,
+  pushLimits,
   cancelRepeat,
   deliver,
   KEY_MISS_MESSAGE,
@@ -14,10 +17,11 @@ import {
   scopedMessageId,
   throttledMessage,
   withDefaults,
+  withSource,
 } from "../push";
-import { rateLimited } from "../ratelimit";
+import { RATE_WINDOW_SECONDS, rateLimited, withRateLimit } from "../ratelimit";
 import { fail, ok } from "../respond";
-import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal, tokenIdScope } from "../tokens";
+import { limitToToken, noteOldKeyUse, oldKeyNotes, resolveSender, retiredMessage, senderOptions, senderRefusal, tokenIdScope } from "../tokens";
 import type { Env, PushParams } from "../types";
 import { deliverAlertGroup } from "./alertmanager";
 
@@ -36,8 +40,8 @@ function fromForm(entries: [string, unknown][]): unknown {
   return Object.fromEntries(entries.filter(([, value]) => typeof value === "string"));
 }
 
-/** 按内容类型解析请求体。解析不了抛异常，由入口回 400 */
-async function parsePayload(raw: Uint8Array, contentType: string): Promise<unknown> {
+/** 按内容类型解析请求体。解析不了抛异常，由入口回 400。自建加密中继（relay/）也用它 */
+export async function parsePayload(raw: Uint8Array, contentType: string): Promise<unknown> {
   const type = contentType.toLowerCase();
   if (type.includes("multipart/form-data")) {
     // 原先 multipart 一律当 JSON 解析，Uptime Kuma 的 form-data 预设只能拿到 400
@@ -78,11 +82,13 @@ export async function handleHook(
   const resolved = await resolveSender(env, key);
   if (!resolved) {
     if (!(await allowKeyMiss(env, request))) return rateLimited(KEY_MISS_MESSAGE);
-    const gone = await retiredMessage(env, key, request, `/hook 的 ${adapter.name} 适配器`);
+    const gone = await retiredMessage(env, key, request, `/hook/{key}/${adapter.name}`);
     if (gone) return fail(410, gone);
     return fail(404, "这个 key 不存在");
   }
   const { channel, recipients } = resolved;
+  // 还在「再用 7 天」里的旧地址：照常推，提醒创建者（见 tokens.ts noteOldKeyUse）
+  await noteOldKeyUse(env, resolved, request, `/hook/{key}/${adapter.name}`);
   const suspended = suspensionRejection(channel);
   if (suspended) return fail(403, suspended);
   const refused = await senderRefusal(env, resolved);
@@ -90,10 +96,14 @@ export async function handleHook(
   // 和路径式推送共用同一份额度：一个通道每分钟最多推这么多，不管从哪个入口进来
   // 超过软上限的照收、静默送达（见 push.ts pushGate）
   const gate = await pushGate(env, channel, recipients);
-  if (gate === "hard") return rateLimited(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
+  const limits = pushLimits(env, channel);
+  if (gate === "hard") return rateLimited(throttledMessage(channel, limits), RATE_WINDOW_SECONDS, limits);
+  // 投递之后的回应都带 RateLimit-Policy（同路径式，Alertmanager、被去重压掉的、投递失败的也一样）；
+  // 这条超过照常响的额度、静默送达的，再带 RateLimit（见 ratelimit.ts withRateLimit）
+  const rated = (res: Response) => withRateLimit(res, advertisedLimits(env, limits), gate === "soft" ? "ring" : undefined);
   // 第三方服务不会替你加密，发到这里的必然是明文
   if (channel.policy?.e2eOnly) {
-    return fail(400, `这个通道只接受端到端加密的消息，而第三方 webhook 无法加密。请换一个通道，或者在自己的机器上用 ${new URL(request.url).origin}/tools/pigeon-send.mjs 加密后再推`);
+    return fail(400, `这个通道只接受端到端加密的消息，而第三方 webhook 无法加密。请换一个通道，或者在自己的机器上用 ${publicOrigin(new URL(request.url))}/tools/pigeon-send.mjs 加密后再推`);
   }
 
   let body: unknown;
@@ -105,8 +115,8 @@ export async function handleHook(
     return fail(400, "请求体不是合法的 JSON（用表单发的话，JSON 要放在 payload 或 data 字段里）");
   }
 
-  // Alertmanager 一次带一组告警：逐条推、逐条恢复（见 routes/alertmanager.ts）
-  if (adapter.name === "alertmanager") return deliverAlertGroup(env, channel, recipients, body, resolved.token, gate === "soft");
+  // Alertmanager 一次带一组告警：逐条推、逐条恢复（见 routes/alertmanager.ts）。每条都写「来自：Alertmanager」
+  if (adapter.name === "alertmanager") return rated(await deliverAlertGroup(env, channel, recipients, body, resolved.token, gate === "soft", adapter.source));
 
   let rendered;
   try {
@@ -139,26 +149,31 @@ export async function handleHook(
       await clearAck(env, channel.id, id);
     }
   }
-  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
-  report.warnings = [...limited.warnings, ...(report.warnings ?? [])];
+  // 通知上写「来自：Uptime Kuma」这类服务名；用发送令牌推的写令牌名（见 push.ts withSource）
+  const report = await deliver(env, channel, recipients, params, {
+    ...withSource(senderOptions(resolved.token, channel), adapter.source),
+    ...(gate === "soft" ? { throttled: true } : {}),
+  });
+  // 用还在「再用 7 天」里的旧地址推的：回应里提示几天后停用（同路径式，见 tokens.ts oldKeyNotes）
+  report.warnings = [...limited.warnings, ...oldKeyNotes(resolved), ...(report.warnings ?? [])];
   const { results, delivered } = report;
 
   if (report.rejection) {
     const { status, message, bytes, limit } = report.rejection;
-    return fail(status, message, { bytes, limit });
+    return rated(fail(status, message, { bytes, limit }));
   }
-  if (report.suppressed) return ok({ adapter: adapter.name, suppressed: "duplicate", ...reportFields(report) });
-  if (results.length === 0) return fail(410, "这个通道下没有可用设备，请在 App 里重新注册");
+  if (report.suppressed) return rated(ok({ adapter: adapter.name, suppressed: "duplicate", ...reportFields(report) }));
+  if (results.length === 0) return rated(fail(410, "这个通道下没有可用设备，请在 App 里重新注册"));
   if (delivered === 0) {
     // 按责任归类：设备失效 410，服务端或 Apple 的问题 502 —— 对方的重试策略据此分得清
     const failure = explainFailures(results);
-    return fail(failure.status, failure.message, {
+    return rated(fail(failure.status, failure.message, {
       devices: results.length,
       reason: failure.reason,
       ...reportFields(report),
-    });
+    }));
   }
-  return ok({
+  return rated(ok({
     ...reportFields(report),
     adapter: adapter.name,
     delivered,
@@ -168,5 +183,5 @@ export async function handleHook(
     ...(report.muted ? { muted: report.muted } : {}),
     // 通道默认值里设了 repeat 的话，适配器推来的告警也会重复提醒；恢复事件会把它停下
     ...(report.repeat ? { repeat: report.repeat } : {}),
-  });
+  }));
 }

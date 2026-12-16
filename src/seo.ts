@@ -1,3 +1,4 @@
+import { isBackupHost, siteHost } from "./entrances";
 import { escapeHtml } from "./invite";
 
 /**
@@ -9,6 +10,10 @@ import { escapeHtml } from "./invite";
 export const PUBLIC_PAGES = ["/", "/docs", "/support", "/privacy", "/terms"] as const;
 
 export function robotsTxt(host: string): string {
+  // 官方备用入口（见 entrances.ts）上是同一个站：整个不让抓，免得搜索引擎收进一份重复的站点、分走主域名
+  if (isBackupHost(host)) {
+    return ["# Pigeon 的备用入口：和主域名是同一个站，不收录", "User-agent: *", "Disallow: /", ""].join("\n");
+  }
   return [
     "# Pigeon。公开的只有下面这几页；其余路径都是接口（推送、webhook、心跳），抓一次就是推一次、报到一次",
     "User-agent: *",
@@ -26,7 +31,7 @@ export function robotsTxt(host: string): string {
 }
 
 export function sitemapXml(host: string): string {
-  const site = escapeHtml(host);
+  const site = escapeHtml(siteHost(host));
   const urls = PUBLIC_PAGES.flatMap((p) => [
     `  <url><loc>https://${site}${p}</loc></url>`,
     `  <url><loc>https://${site}${p}?lang=zh</loc></url>`,
@@ -44,7 +49,8 @@ ${urls}
  * 而不是页面第一段。host 取自请求（路由只放行自己的域名），照样转义
  */
 export function pageMeta(host: string, path: string, title: string, description: string, language: "zh" | "en" = "zh"): string {
-  const base = `https://${escapeHtml(host)}${path}`;
+  // 备用入口上的页面也指回主域名（siteHost）；publicsite.ts 给 ?lang=zh 改 canonical 时按同一个主机名找
+  const base = `https://${escapeHtml(siteHost(host))}${path}`;
   const url = language === "en" ? `${base}?lang=en` : base;
   const t = escapeHtml(title);
   const d = escapeHtml(description);

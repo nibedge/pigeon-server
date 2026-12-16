@@ -26,6 +26,7 @@ import {
 import { privacyPage } from "../.test-build/s3web/privacy.mjs";
 import { termsPage } from "../.test-build/s3web/terms.mjs";
 import { landingPage } from "../.test-build/s3web/landing.mjs";
+import { locProblems } from "./serverloc.mjs";
 
 let failures = 0;
 function check(label, cond, detail = "") {
@@ -520,6 +521,8 @@ console.log("\n★ 登记时报的 supports：只留认得的，每次登记以�
   check("★ 装回旧版 App（再登记时不报）：摘掉，不再给它推到期撤回", (await register({})).status === 200 && stored(a.account_id)?.supports === undefined, JSON.stringify(stored(a.account_id)));
   await register({ supports: ["expiry"] });
   check("★ 之前登记过的设备换上新版：下次启动静默登记时补上", JSON.stringify(stored(a.account_id)?.supports) === '["expiry"]', JSON.stringify(stored(a.account_id)));
+  await register({ supports: ["expiry", "httpmedia"] });
+  check("★ 报了 httpmedia（http 的图片、链接铃声原样推，几张图）：记下", JSON.stringify(stored(a.account_id)?.supports) === '["expiry","httpmedia"]', JSON.stringify(stored(a.account_id)));
   await register({ supports: "expiry" });
   check("不是数组的当没报", stored(a.account_id)?.supports === undefined, JSON.stringify(stored(a.account_id)));
   const legacy = await create(env, fakeToken("t"));
@@ -540,6 +543,451 @@ console.log("\n★ 没有 APNs 私钥（本地开发）：整段跳过");
   const keysBefore = env.PIGEON_KV.store.size;
   if (typeof admission === "object") await admission.commit("acct0001");
   check("回执照样能 commit，什么也不写", typeof admission === "object" && env.PIGEON_KV.store.size === keysBefore);
+}
+
+// ── 撤销更换、恢复旧地址（routes/keyrestore.ts、tokens.ts restoreRetiredKey）──────────
+
+/** 走 Worker 的入口，和 App 一样的路径与凭据 */
+async function keyEnv() {
+  const env = makeEnv();
+  const send = (method, path, opts = {}) => worker.fetch(req(method, path, opts), env, {}).then(json);
+  const owner = async (seed) => {
+    const made = (await send("POST", "/account", { body: { device_token: fakeToken(seed), environment: "sandbox", device_name: "x" } })).json.data;
+    return { id: made.account_id, secret: made.secret, cid: made.channels[0].id, key: made.channels[0].key };
+  };
+  const base = (a, cid = a.cid) => `/account/${a.id}/channels/${cid}`;
+  const keyOf = async (a, cid = a.cid) =>
+    (await send("GET", `/account/${a.id}`, { secret: a.secret })).json.data.channels.find((c) => c.id === cid)?.key;
+  const rotate = async (a, cid = a.cid) => (await send("POST", `${base(a, cid)}/key`, { secret: a.secret })).json.data.key;
+  const restore = (a, body, cid = a.cid) => send("POST", `${base(a, cid)}/key-restore`, { secret: a.secret, body });
+  const status = (a, cid = a.cid) => send("GET", `${base(a, cid)}/key-status`, { secret: a.secret });
+  const record = (key) => JSON.parse(env.PIGEON_KV.store.get(`oldkey:${sha256hex(key)}`) ?? "null");
+  const edit = (key, change) => env.PIGEON_KV.store.set(`oldkey:${sha256hex(key)}`, JSON.stringify(change(record(key))));
+  return { env, send, owner, base, keyOf, rotate, restore, status, record, edit };
+}
+
+console.log("\n★ 老路径：…/key 后面多一段一律 404，不再被当成换地址");
+{
+  const t = await keyEnv();
+  const A = await t.owner("a");
+  for (const tail of ["restore", "status", "x/y"]) {
+    const r = await t.send("POST", `${t.base(A)}/key/${tail}`, { secret: A.secret, body: { key: A.key } });
+    check(`★ POST …/key/${tail} → 404`, r.status === 404, `${r.status} ${JSON.stringify(r.json)}`);
+  }
+  check("★ 地址没被换掉", (await t.keyOf(A)) === A.key);
+  check("GET …/key 照旧 405", (await t.send("GET", `${t.base(A)}/key`, { secret: A.secret })).status === 405);
+  check("GET …/key-restore → 405、POST …/key-status → 405", (await t.send("GET", `${t.base(A)}/key-restore`, { secret: A.secret })).status === 405 &&
+    (await t.send("POST", `${t.base(A)}/key-status`, { secret: A.secret })).status === 405);
+  check("…/key-restore/多一段 → 404", (await t.send("POST", `${t.base(A)}/key-restore/x`, { secret: A.secret, body: { key: A.key } })).status === 404);
+  check("没带凭据 → 401", (await t.send("GET", `${t.base(A)}/key-status`)).status === 401);
+}
+
+console.log("\n★ 撤销更换：旧地址回来，刚换出的新地址停用");
+{
+  const t = await keyEnv();
+  const A = await t.owner("b");
+  const old = A.key;
+  const fresh = await t.rotate(A);
+  check("换了地址（前置）", fresh && fresh !== old);
+  const before = (await t.status(A)).json.data;
+  const row = before.retired[0];
+  check("★ 状态里有刚换下的那个：摘要前 12 位、能恢复、30 天", before.retired.length === 1 && row.id === sha256hex(old).slice(0, 12) &&
+    row.restorable === true && row.reason === "rotate" && row.until - row.at === 30 * 86400_000 && before.restore_days === 30, JSON.stringify(before));
+  // 旧地址还有人在用：回 410，记下提醒时刻
+  const gone = await t.send("GET", `/${old}?body=x`);
+  check("旧地址回 410（前置）", gone.status === 410, JSON.stringify(gone.json));
+  const noticed = (await t.status(A)).json.data.retired[0];
+  check("★ 状态里有「最近一次提醒」", typeof noticed.noticed_at === "number" && noticed.restorable === true, JSON.stringify(noticed));
+  check("记下提醒时整条写回，缘由和群组标记还在", t.record(old).reason === "rotate" && t.record(old).group === false, JSON.stringify(t.record(old)));
+
+  const undo = await t.restore(A, { key: old });
+  check("★ 撤销 → 200，回来的是旧地址", undo.status === 200 && undo.json.data.key === old && undo.json.data.restored === true && undo.json.data.effective_within === 60, JSON.stringify(undo.json));
+  check("★ 通道现在的地址就是旧地址", (await t.keyOf(A)) === old);
+  const pushOld = await t.send("GET", `/${old}?body=回来了`);
+  check("★ 旧地址又能推", pushOld.status === 200, JSON.stringify(pushOld.json));
+  const pushNew = await t.send("GET", `/${fresh}?body=x`);
+  check("★ 刚换出的新地址停用：回 410「地址已停用」", pushNew.status === 410 && /地址已停用/.test(pushNew.json?.message ?? ""), JSON.stringify(pushNew.json));
+  check("恢复的那条墓碑删掉了", t.record(old) === null);
+  const after = (await t.status(A)).json.data.retired;
+  check("★ 状态里换成了刚才的新地址（缘由 restore，30 天里也还能再恢复）", after.length === 1 && after[0].id === sha256hex(fresh).slice(0, 12) && after[0].reason === "restore" && after[0].restorable === true, JSON.stringify(after));
+  check("新地址的墓碑记在清单里", JSON.parse(t.env.PIGEON_KV.store.get(`stok:ch:${A.cid}`)).retired.some((r) => r.hash === sha256hex(fresh)));
+
+  const again = await t.restore(A, { key: old });
+  check("★ 再交一次现在的地址（回应丢了重试）→ 200，什么都不变", again.status === 200 && again.json.data.restored === false && (await t.keyOf(A)) === old, JSON.stringify(again.json));
+}
+
+console.log("\n★ 在别的设备上粘贴旧地址恢复：认整条地址里的 key");
+{
+  const t = await keyEnv();
+  const A = await t.owner("c");
+  const old = A.key;
+  await t.rotate(A);
+  const pasted = await t.restore(A, { key: `https://nfo.im/${old}/服务器/挂了?sound=alarm` });
+  check("★ 粘贴整条推送地址 → 恢复", pasted.status === 200 && pasted.json.data.key === old && (await t.keyOf(A)) === old, JSON.stringify(pasted.json));
+  await t.rotate(A);
+  const hook = await t.restore(A, { keys: ["https://nfo.im/hook/" + old + "/github"] });
+  check("/hook/{key}/… 的地址、keys 数组也认", hook.status === 200 && (await t.keyOf(A)) === old, JSON.stringify(hook.json));
+  await t.rotate(A);
+  const robot = await t.restore(A, { key: `https://nfo.im/robot/send?access_token=${old}` });
+  check("群机器人格式 ?access_token= 也认", robot.status === 200 && (await t.keyOf(A)) === old, JSON.stringify(robot.json));
+  const bad = await t.restore(A, { key: "不是地址" });
+  check("认不出地址 → 400 bad_address", bad.status === 400 && bad.json.data?.reason === "bad_address", JSON.stringify(bad.json));
+
+  // 路径式地址只取第一段：英文的标题、正文不当成候选。旧地址放在标题的位置上也不该被拿去恢复
+  const current = await t.rotate(A);
+  const titled = await t.restore(A, { key: `https://nfo.im/abcdefghijklmnopqrstuv/${old}/disk-usage-95pct` });
+  check("★ 路径式地址：标题、正文那几段不当成 key（旧地址写在标题位置也不认）", titled.status === 400 && (await t.keyOf(A)) === current, JSON.stringify(titled.json));
+  const mirror = await t.restore(A, { key: `https://nfo.im/open-apis/bot/v2/hook/${old}` });
+  check("key 在最后一段的群机器人格式也认", mirror.status === 200 && (await t.keyOf(A)) === old, JSON.stringify(mirror.json));
+}
+
+console.log("\n★ 别的通道的、编的、超过 30 天的：一律不认，地址不动");
+{
+  const t = await keyEnv();
+  const A = await t.owner("d");
+  const B = await t.owner("e");
+  const bOld = B.key;
+  await t.rotate(B);
+  const aNow = A.key;
+  const other = await t.restore(A, { key: bOld });
+  check("★ 别人通道换下的地址 → 400 not_restorable（不说是别人的）", other.status === 400 && other.json.data?.reason === "not_restorable", JSON.stringify(other.json));
+  check("★ A 的地址没动", (await t.keyOf(A)) === aNow);
+  const madeUp = await t.restore(A, { key: "abcdefghijklmnopqrstuv" });
+  check("★ 编的 → 400，和别人的一样的回答", madeUp.status === 400 && madeUp.json.message === other.json.message, JSON.stringify(madeUp.json));
+
+  await t.rotate(A);
+  const day = 86400_000;
+  t.edit(aNow, (r) => ({ ...r, at: Date.now() - 31 * day, until: Date.now() - day }));
+  const stale = await t.restore(A, { key: aNow });
+  check("★ 超过 30 天（墓碑还没被存储清掉）→ 400", stale.status === 400 && stale.json.data?.reason === "not_restorable", JSON.stringify(stale.json));
+  t.edit(aNow, (r) => ({ ...r, at: Date.now() - 31 * day, until: Date.now() + day }));
+  check("换下的时刻超过 30 天、到期时刻写坏了的也不认", (await t.restore(A, { key: aNow })).status === 400);
+  check("超过 30 天的不列进状态", (await t.status(A)).json.data.retired.every((r) => r.id !== sha256hex(aNow).slice(0, 12)));
+}
+
+console.log("\n★ 群组：升级之前换下的地址不能再恢复");
+{
+  const t = await keyEnv();
+  const A = await t.owner("f");
+  const personal = A.key;
+  await t.rotate(A);
+  const upgrade = await t.send("PATCH", t.base(A), { secret: A.secret, body: { group: true } });
+  check("设为群组（前置）", upgrade.status === 200, JSON.stringify(upgrade.json));
+  check("★ 升级时把之前换下的封死", t.record(personal)?.sealed === true, JSON.stringify(t.record(personal)));
+  check("通道记下升级时刻", typeof JSON.parse(t.env.PIGEON_KV.store.get(`chan:${A.cid}`)).groupAt === "number");
+  const refused = await t.restore(A, { key: personal });
+  check("★ 恢复升级前换下的 → 403 group_upgrade", refused.status === 403 && refused.json.data?.reason === "group_upgrade", JSON.stringify(refused.json));
+  check("状态里标着不能恢复", (await t.status(A)).json.data.retired.find((r) => r.id === sha256hex(personal).slice(0, 12))?.restorable === false);
+  check("封死的照样回 410「地址已停用」", (await t.send("GET", `/${personal}?body=x`)).status === 410);
+
+  // 封死没写成（清单只记 20 个）：靠通道上的升级时刻兜底
+  t.edit(personal, (r) => { const { sealed: _s, ...rest } = r; return rest; });
+  check("★ 没封到的、早于升级时刻的 → 照样 403", (await t.restore(A, { key: personal })).status === 403);
+
+  // 升级之后、作为群换下的：可以恢复
+  const groupKey = await t.keyOf(A);
+  await t.rotate(A);
+  check("换下时就是群 → 记 group: true", t.record(groupKey)?.group === true, JSON.stringify(t.record(groupKey)));
+  const ok = await t.restore(A, { key: groupKey });
+  check("★ 升级之后换下的 → 能恢复", ok.status === 200 && (await t.keyOf(A)) === groupKey, JSON.stringify(ok.json));
+}
+
+console.log("\n★ 群组：第一个人加入（国际服务的个人通道邀请了人也算群）同样封死之前的地址");
+{
+  const t = await keyEnv();
+  const A = await t.owner("g");
+  const M = await t.owner("h");
+  const personal = A.key;
+  await t.rotate(A);
+  const code = (await t.send("POST", `${t.base(A)}/invites`, { secret: A.secret })).json.data.code;
+  const joined = await t.send("POST", `/account/${M.id}/invites/${code}`, { secret: M.secret });
+  check("成员加入（前置）", joined.status === 200, JSON.stringify(joined.json));
+  check("★ 加入时封死", t.record(personal)?.sealed === true, JSON.stringify(t.record(personal)));
+  check("★ 恢复 → 403", (await t.restore(A, { key: personal })).status === 403);
+  check("成员看不到状态、也不能恢复（只有创建者）", (await t.send("GET", `/account/${M.id}/channels/${A.cid}/key-status`, { secret: M.secret })).status === 403 &&
+    (await t.send("POST", `/account/${M.id}/channels/${A.cid}/key-restore`, { secret: M.secret, body: { key: personal } })).status === 403);
+}
+
+console.log("\n★ 上线之前留下、没记缘由的旧记录：通道是群组就不认，不是群组照常恢复");
+{
+  const t = await keyEnv();
+  const A = await t.owner("i");
+  const legacy = A.key;
+  await t.rotate(A);
+  const strip = (r) => { const { reason: _r, group: _g, sealed: _s, ...rest } = r; return rest; };
+  t.edit(legacy, strip);
+  const personal = await t.restore(A, { key: legacy });
+  check("★ 个人通道 → 能恢复", personal.status === 200 && (await t.keyOf(A)) === legacy, JSON.stringify(personal.json));
+
+  // 上线之前就已经是群的（没有升级时刻、没封过）：旧记录一律不认
+  const G = await t.owner("j");
+  const made = (await t.send("POST", `/account/${G.id}/channels`, { secret: G.secret, body: { name: "值班群", group: true } })).json.data.channel;
+  const gKey = made.key ?? (await t.keyOf(G, made.id));
+  await t.rotate(G, made.id);
+  t.edit(gKey, strip);
+  const group = await t.restore(G, { key: gKey }, made.id);
+  check("★ 群组 → 403 group_upgrade", group.status === 403 && group.json.data?.reason === "group_upgrade", JSON.stringify(group.json));
+  // 同一个群、新记录（换下时就是群）可以
+  const now = await t.keyOf(G, made.id);
+  await t.rotate(G, made.id);
+  check("同一个群里换下、带缘由的新记录 → 能恢复", (await t.restore(G, { key: now }, made.id)).status === 200);
+}
+
+console.log("\n★ 恢复按账号限次数：每小时 10 次，成不成都算");
+{
+  const t = await keyEnv();
+  const A = await t.owner("k");
+  const tries = [];
+  for (let i = 0; i < 10; i++) tries.push((await t.restore(A, { key: `abcdefghijklmnopqrst${String(i).padStart(2, "0")}` })).status);
+  check("前 10 次照常回答（400）", tries.every((s) => s === 400), tries.join(","));
+  const over = await t.send("POST", `${t.base(A)}/key-restore`, { secret: A.secret, body: { key: A.key } });
+  check("★ 第 11 次 → 429，带 Retry-After", over.status === 429 && Number(over.headers.get("retry-after")) > 0, `${over.status} ${JSON.stringify(over.json)}`);
+  const B = await t.owner("l");
+  check("别的账号不受影响", (await t.restore(B, { key: B.key })).status === 200);
+}
+
+// ── 旧地址再用 7 天（tokens.ts「旧地址再用 7 天」、db.ts rotateKey / resolveChannel）──────────
+
+const DAY = 86400_000;
+/** 把钟往后拨一段再做事：宽限、提醒、30 天都按 Date.now() 算 */
+async function later(ms, work) {
+  const real = Date.now;
+  Date.now = () => real() + ms;
+  try {
+    return await work();
+  } finally {
+    Date.now = real;
+  }
+}
+/** 从 from 起截下的 APNs 请求里，给创建者的「旧地址还在用」提醒 */
+const graceNotices = (from) => apns.slice(from).filter((r) => r.payload?.aps?.alert?.title === "旧地址还在用");
+const chanOf = (t, a) => JSON.parse(t.env.PIGEON_KV.store.get(`chan:${a.cid}`));
+
+console.log("\n★ 旧地址再用 7 天：这几天照常推，每天提醒一次，到期自动停用");
+{
+  const t = await keyEnv();
+  const A = await t.owner("m");
+  const old = A.key;
+  check("key-status 说服务端支持几天（grace_days: 7）", (await t.status(A)).json.data.grace_days === 7);
+  const rotated = await t.send("POST", `${t.base(A)}/key`, { secret: A.secret, body: { grace_days: 7 } });
+  const fresh = rotated.json?.data?.key;
+  const until = rotated.json?.data?.grace_until;
+  check("★ 换地址 → 200，回 grace_until（7 天后）", rotated.status === 200 && fresh && fresh !== old &&
+    Math.abs(until - (Date.now() + 7 * DAY)) < 60_000 && rotated.json.data.grace_refused === undefined, JSON.stringify(rotated.json));
+  check("通道上记着旧地址和停用时刻，不给 App", chanOf(t, A).keyGrace?.key === old && chanOf(t, A).keyGrace.until === until &&
+    (await t.send("GET", `/account/${A.id}`, { secret: A.secret })).json.data.channels.every((c) => !("keyGrace" in c) && !("key_grace" in c)));
+  const pointerTtl = t.env.PIGEON_KV.ttl.get(`ch:${old}`);
+  check("旧指针留着、带上过期时间（7 天加 1 小时）", t.env.PIGEON_KV.store.has(`ch:${old}`) && pointerTtl > 7 * 86400 && pointerTtl <= 7 * 86400 + 3600 + 5, String(pointerTtl));
+  const tomb = t.record(old);
+  check("★ 墓碑换下时就立好：停用时刻、30 天从停用算", tomb?.graceUntil === until && tomb.until === until + 30 * DAY && tomb.reason === "rotate" && tomb.group === false, JSON.stringify(tomb));
+
+  const before = apns.length;
+  const viaOld = await t.send("GET", `/${old}?body=${encodeURIComponent("旧地址还能推")}`, { headers: { "user-agent": "curl/8.4.0" } });
+  check("★ 旧地址照常推 → 200、送到了", viaOld.status === 200 && viaOld.json.data.delivered >= 1, JSON.stringify(viaOld.json));
+  check("回应里提示：换下来的旧推送地址，7 天后停用", (viaOld.json.data.warnings ?? []).some((w) => w.includes("换下来的旧推送地址，7 天后停用")), JSON.stringify(viaOld.json.data.warnings));
+  const first = graceNotices(before);
+  const firstText = first[0]?.payload?.aps?.alert?.body ?? "";
+  check("★ 创建者收到一条「旧地址还在用」：7 天后停用、写明入口和程序", first.length === 1 && firstText.includes("7 天后停用") && firstText.includes("/{key} · curl/8.4.0"), firstText);
+  check("提醒是静默的", first[0]?.headers?.["apns-priority"] === "5" || first[0]?.payload?.aps?.["interruption-level"] === "passive", JSON.stringify(first[0]?.payload?.aps));
+  const firstAlert = first[0]?.payload?.aps?.alert ?? {};
+  check("★ 提醒带本地化的键（英文、繁体、日文界面按自己的语言显示）：天数和来源是参数，正文就是键填上参数",
+    firstAlert["title-loc-key"] === "旧地址还在用" && firstAlert["loc-key"]?.includes("换下的旧地址还在推送，%@ 天后停用") &&
+    // 来源写成入口的路径和程序名，各种语言都一样（不放「路径式推送」这种要翻译的字）
+    JSON.stringify(firstAlert["loc-args"]) === JSON.stringify([chanOf(t, A).name, "7", "/{key} · curl/8.4.0"]) &&
+    firstAlert.body === firstAlert["loc-key"].replace(/%@/g, (() => { let i = 0; return () => firstAlert["loc-args"][i++]; })()), JSON.stringify(firstAlert));
+  check("★ 键在 server-loc-keys.json 上、填好参数和标题正文一字不差（serverloc.mjs）", locProblems(first[0]?.payload).length === 0, locProblems(first[0]?.payload).join(" | "));
+  const batch = await t.send("POST", "/push", { body: { device_key: old, body: "批量接口也行" } });
+  check("批量接口 /push 用旧地址也照常推、带同样的提示", batch.status === 200 && JSON.stringify(batch.json).includes("换下来的旧推送地址"), JSON.stringify(batch.json));
+  const hook = await t.send("POST", `/hook/${old}/json`, { body: { title: "hook", text: "x" } });
+  check("★ /hook 用旧地址也照常推，回应 warnings 里同样提示", hook.status === 200 && (hook.json.data.warnings ?? []).some((w) => w.includes("换下来的旧推送地址，7 天后停用")), JSON.stringify(hook.json));
+  const robot = await t.send("POST", `/robot/send?access_token=${old}`, { body: { msgtype: "text", text: { content: "机器人格式" } } });
+  check("★ 群机器人格式用旧地址也照常推，回应 warnings 里同样提示", robot.status === 200 && robot.json?.errcode === 0 && (robot.json.warnings ?? []).some((w) => w.includes("换下来的旧推送地址")), JSON.stringify(robot.json));
+  check("★ 一天只提醒一次：又推了三条，提醒还是一条", graceNotices(before).length === 1);
+  const viaNew = await t.send("GET", `/${fresh}?body=x`);
+  check("新地址照常推，没有旧地址的提示", viaNew.status === 200 && !(viaNew.json.data.warnings ?? []).some((w) => w.includes("旧推送地址")), JSON.stringify(viaNew.json));
+  const row = (await t.status(A)).json.data.retired[0];
+  check("★ 状态里那一项带 grace_until、能恢复、记着最近一次提醒", row?.id === sha256hex(old).slice(0, 12) && row.grace_until === until && row.restorable === true &&
+    typeof row.noticed_at === "number", JSON.stringify(row));
+
+  // 第二天
+  const nextDay = await later(25 * 3600_000, () => t.send("GET", `/${old}?body=x`));
+  const second = graceNotices(before);
+  check("★ 第二天再用旧地址：照常推，又提醒一次（6 天后停用）", nextDay.status === 200 && second.length === 2 &&
+    (second[1]?.payload?.aps?.alert?.body ?? "").includes("6 天后停用"), second.map((n) => n.payload?.aps?.alert?.body).join(" | "));
+  const lastDay = await later(7 * DAY - 3600_000, () => t.send("GET", `/${old}?body=x`));
+  const lastAlert = graceNotices(before)[2]?.payload?.aps?.alert ?? {};
+  check("最后一天：提醒说一天之内停用（另一个键，参数只有通道名和来源）", lastDay.status === 200 && (lastAlert.body ?? "").includes("一天之内停用") &&
+    lastAlert["loc-key"]?.includes("换下的旧地址还在推送，一天之内停用") && lastAlert["loc-args"]?.length === 2, JSON.stringify(lastAlert));
+  check("最后一天的提醒：键对得上（serverloc.mjs）", locProblems(graceNotices(before)[2]?.payload).length === 0, locProblems(graceNotices(before)[2]?.payload).join(" | "));
+
+  // 到期
+  const beforeStop = apns.length;
+  const retiredNotices = (from) => apns.slice(from).filter((r) => r.payload?.aps?.alert?.title === "旧地址还有人在用");
+  const stopped = await later(7 * DAY + 60_000, () => t.send("GET", `/${old}?body=x`));
+  check("★ 到期自动停用：旧地址回 410「地址已停用」", stopped.status === 410 && /地址已停用/.test(stopped.json?.message ?? ""), JSON.stringify(stopped.json));
+  // 一小时前刚在宽限里提醒过：停用之后第一条被拒的照样马上提醒，不等到第二天（两种提醒分开记）
+  const rejectedNotice = retiredNotices(beforeStop);
+  const rejectedAlert = rejectedNotice[0]?.payload?.aps?.alert ?? {};
+  check("★ 停用后第一条被拒的推送：马上提醒「旧地址还有人在用…已拒收」，不因当天宽限里提醒过就不说", rejectedNotice.length === 1 &&
+    (rejectedAlert.body ?? "").includes("已拒收") && rejectedAlert["title-loc-key"] === "旧地址还有人在用" && rejectedAlert["loc-args"]?.length === 2,
+    JSON.stringify(apns.slice(beforeStop).map((r) => r.payload?.aps?.alert)));
+  check("「已拒收」的提醒：键对得上（serverloc.mjs）", locProblems(rejectedNotice[0]?.payload).length === 0, locProblems(rejectedNotice[0]?.payload).join(" | "));
+  check("墓碑上两种提醒的时刻分开记", typeof t.record(old)?.graceNoticedAt === "number" && t.record(old).noticedAt > t.record(old).graceNoticedAt, JSON.stringify(t.record(old)));
+  await later(7 * DAY + 120_000, () => t.send("GET", `/${old}?body=x`));
+  check("停用之后照样一天最多一次", retiredNotices(beforeStop).length === 1);
+  const after = await later(8 * DAY, () => t.status(A));
+  const afterRow = after.json.data.retired[0];
+  check("到期之后：状态里不再有 grace_until，照样能恢复", afterRow && afterRow.grace_until === undefined && afterRow.restorable === true, JSON.stringify(afterRow));
+  const renamed = await later(8 * DAY, () => t.send("PATCH", t.base(A), { secret: A.secret, body: { name: "改个名" } }));
+  check("到期之后下一次改动通道：通道上的旧地址删掉", renamed.status === 200 && chanOf(t, A).keyGrace === undefined, JSON.stringify(chanOf(t, A).keyGrace));
+  // 30 天从停用那天算：换下 35 天（停用 28 天）还能恢复，停用 31 天就不行
+  const tooLate = await later(38 * DAY + 60_000, () => t.restore(A, { key: old }));
+  check("停用超过 30 天 → 不能恢复", tooLate.status === 400, JSON.stringify(tooLate.json));
+  const restored = await later(35 * DAY, () => t.restore(A, { key: old }));
+  check("★ 换下 35 天、停用 28 天 → 还能恢复（30 天从停用那天算）", restored.status === 200 && (await t.keyOf(A)) === old, JSON.stringify(restored.json));
+}
+
+console.log("\n★ 地址泄露了、老 App、群组：一律立即停用");
+{
+  const t = await keyEnv();
+  const A = await t.owner("n");
+  const leaked = await t.send("POST", `${t.base(A)}/key`, { secret: A.secret, body: { grace_days: 7, leaked: true } });
+  check("★ 带 leaked: true → 立即停用，回 grace_refused: leaked，没有 grace_until", leaked.status === 200 && leaked.json.data.grace_refused === "leaked" &&
+    leaked.json.data.grace_until === undefined, JSON.stringify(leaked.json));
+  check("★ 泄露的旧地址马上回 410，指针删了，通道上没记", (await t.send("GET", `/${A.key}?body=x`)).status === 410 && !t.env.PIGEON_KV.store.has(`ch:${A.key}`) && !chanOf(t, A).keyGrace);
+  check("墓碑没有宽限：30 天从现在算", t.record(A.key)?.graceUntil === undefined && t.record(A.key).until - t.record(A.key).at === 30 * DAY);
+
+  const B = await t.owner("o");
+  const plain = await t.send("POST", `${t.base(B)}/key`, { secret: B.secret });
+  check("★ 老 App 什么都不带 → 照旧立即停用，回应只有 key", plain.status === 200 && Object.keys(plain.json.data).join() === "key" &&
+    (await t.send("GET", `/${B.key}?body=x`)).status === 410, JSON.stringify(plain.json));
+  const zero = await t.send("POST", `${t.base(B)}/key`, { secret: B.secret, body: { grace_days: 0 } });
+  check("grace_days: 0 → 立即停用", zero.status === 200 && zero.json.data.grace_until === undefined && zero.json.data.grace_refused === undefined);
+  const capped = await t.send("POST", `${t.base(B)}/key`, { secret: B.secret, body: { grace_days: 30 } });
+  check("grace_days 给多了按 7 天", capped.status === 200 && Math.abs(capped.json.data.grace_until - (Date.now() + 7 * DAY)) < 60_000, JSON.stringify(capped.json));
+
+  const G = await t.owner("p");
+  const made = (await t.send("POST", `/account/${G.id}/channels`, { secret: G.secret, body: { name: "值班群", group: true } })).json.data.channel;
+  const gKey = made.key ?? (await t.keyOf(G, made.id));
+  const group = await t.send("POST", `${t.base(G, made.id)}/key`, { secret: G.secret, body: { grace_days: 7 } });
+  check("★ 群组 → 不给宽限，回 grace_refused: group，旧地址立即停用", group.status === 200 && group.json.data.grace_refused === "group" &&
+    group.json.data.grace_until === undefined && (await t.send("GET", `/${gKey}?body=x`)).status === 410, JSON.stringify(group.json));
+}
+
+console.log("\n★ 删掉的发送令牌还有人在用：提醒创建者，键对得上");
+{
+  const t = await keyEnv();
+  const A = await t.owner("tk");
+  const tokens = `${t.base(A)}/tokens`;
+  const notices = (from) => apns.slice(from).filter((r) => r.payload?.aps?.alert?.title === "删掉的发送令牌还有人在用");
+  const named = (await t.send("POST", tokens, { secret: A.secret, body: { name: "NAS" } })).json?.data;
+  check("（前置）建了令牌 NAS", typeof named?.value === "string" && typeof named?.token?.id === "string", JSON.stringify(named));
+  await t.send("DELETE", `${tokens}/${named.token.id}`, { secret: A.secret });
+  const before = apns.length;
+  const gone = await t.send("GET", `/${named.value}?body=x`, { headers: { "user-agent": "curl/8.4.0" } });
+  const alert = notices(before)[0]?.payload?.aps?.alert ?? {};
+  check("★ 删掉的令牌 → 410，创建者收到提醒：令牌名字当参数", gone.status === 410 && notices(before).length === 1 &&
+    alert["title-loc-key"] === "删掉的发送令牌还有人在用" && alert["loc-args"]?.[1] === "NAS" && locProblems(notices(before)[0].payload).length === 0,
+    JSON.stringify([gone.status, alert, locProblems(notices(before)[0]?.payload)]));
+
+  // 删的时候已经读不到令牌的记录（名字没了）：换一个不带名字的键，不拿要翻译的「未命名」当参数
+  const lost = (await t.send("POST", tokens, { secret: A.secret, body: { name: "旧脚本" } })).json?.data;
+  const entry = JSON.parse(t.env.PIGEON_KV.store.get(`stok:ch:${A.cid}`) ?? "{}").tokens?.find((x) => x.id === lost?.token?.id);
+  check("（前置）令牌的记录在 stok:{摘要}", entry && t.env.PIGEON_KV.store.has(`stok:${entry.hash}`));
+  if (entry) t.env.PIGEON_KV.store.delete(`stok:${entry.hash}`);
+  await t.send("DELETE", `${tokens}/${lost?.token?.id}`, { secret: A.secret });
+  const beforeLost = apns.length;
+  const goneLost = await t.send("GET", `/${lost?.value}?body=x`);
+  const lostAlert = notices(beforeLost)[0]?.payload?.aps?.alert ?? {};
+  check("★ 没名字的：键里不带令牌名，参数只有通道名和来源，正文里没有「未命名」", goneLost.status === 410 &&
+    lostAlert["loc-key"]?.startsWith("「%@」删掉的一个发送令牌又收到了推送") && lostAlert["loc-args"]?.length === 2 && !(lostAlert.body ?? "").includes("未命名") &&
+    locProblems(notices(beforeLost)[0]?.payload).length === 0, JSON.stringify([goneLost.status, lostAlert, locProblems(notices(beforeLost)[0]?.payload)]));
+}
+
+console.log("\n★ 宽限里变成群组：旧地址当场停用、封死");
+{
+  const t = await keyEnv();
+  const A = await t.owner("q");
+  const old = A.key;
+  await t.send("POST", `${t.base(A)}/key`, { secret: A.secret, body: { grace_days: 7 } });
+  check("宽限里旧地址能推（前置）", (await t.send("GET", `/${old}?body=x`)).status === 200);
+  const upgrade = await t.send("PATCH", t.base(A), { secret: A.secret, body: { group: true } });
+  check("设为群组（前置）", upgrade.status === 200, JSON.stringify(upgrade.json));
+  check("★ 旧地址当场停用：回 410", (await t.send("GET", `/${old}?body=x`)).status === 410);
+  const tomb = t.record(old);
+  check("★ 墓碑封死、停用时刻改成升级那一刻", tomb?.sealed === true && Math.abs(tomb.graceUntil - Date.now()) < 60_000 && Math.abs(tomb.until - (Date.now() + 30 * DAY)) < 60_000, JSON.stringify(tomb));
+  check("通道上不再记旧地址，旧指针删了", !chanOf(t, A).keyGrace && !t.env.PIGEON_KV.store.has(`ch:${old}`));
+  check("恢复 → 403 group_upgrade", (await t.restore(A, { key: old })).status === 403);
+  // 指针没删掉、通道上的宽限没写掉（换了别的样子变成群）：推送时群组一概不认
+  t.env.PIGEON_KV.store.set(`ch:${old}`, JSON.stringify({ id: A.cid }));
+  const record = chanOf(t, A);
+  t.env.PIGEON_KV.store.set(`chan:${A.cid}`, JSON.stringify({ ...record, keyGrace: { key: old, until: Date.now() + DAY } }));
+  check("★ 兜底：通道是群组时，记着的宽限也不认", (await t.send("GET", `/${old}?body=x`)).status === 410);
+
+  const C = await t.owner("r");
+  const M = await t.owner("s");
+  const cOld = C.key;
+  await t.send("POST", `${t.base(C)}/key`, { secret: C.secret, body: { grace_days: 7 } });
+  const code = (await t.send("POST", `${t.base(C)}/invites`, { secret: C.secret })).json.data.code;
+  const joined = await t.send("POST", `/account/${M.id}/invites/${code}`, { secret: M.secret });
+  check("第一个人加入（前置）", joined.status === 200, JSON.stringify(joined.json));
+  check("★ 第一个人加入：宽限里的旧地址同样当场停用、封死", (await t.send("GET", `/${cOld}?body=x`)).status === 410 && t.record(cOld)?.sealed === true);
+}
+
+console.log("\n★ 宽限和撤销、再换一次、现在停用");
+{
+  const t = await keyEnv();
+  const A = await t.owner("t");
+  const rotateKeeping = async () => (await t.send("POST", `${t.base(A)}/key`, { secret: A.secret, body: { grace_days: 7 } })).json.data.key;
+  const k0 = A.key;
+  const k1 = await rotateKeeping();
+  const undo = await t.restore(A, { key: k0 });
+  check("★ 宽限里撤销更换 → 旧地址回来", undo.status === 200 && (await t.keyOf(A)) === k0, JSON.stringify(undo.json));
+  check("撤销之后：通道上不再记宽限，回来的地址推送不带提示", !chanOf(t, A).keyGrace &&
+    !((await t.send("GET", `/${k0}?body=x`)).json.data.warnings ?? []).some((w) => w.includes("旧推送地址")));
+  check("刚换出的新地址停用 → 410", (await t.send("GET", `/${k1}?body=x`)).status === 410);
+
+  const k2 = await rotateKeeping(); // k0 进宽限
+  const k3 = await rotateKeeping(); // 再换一次：k0 当场停用，k2 进宽限
+  check("★ 宽限里再换一次：上一个旧地址当场停用", (await t.send("GET", `/${k0}?body=x`)).status === 410);
+  const k0tomb = t.record(k0);
+  check("它的墓碑改成从现在停用、30 天从现在算，指针删了", Math.abs(k0tomb?.graceUntil - Date.now()) < 60_000 &&
+    Math.abs(k0tomb.until - (Date.now() + 30 * DAY)) < 60_000 && !t.env.PIGEON_KV.store.has(`ch:${k0}`), JSON.stringify(k0tomb));
+  check("刚换下的那个照常推（宽限只给最近的一个）", (await t.send("GET", `/${k2}?body=x`)).status === 200 && (await t.send("GET", `/${k3}?body=x`)).status === 200);
+  const statusRows = (await t.status(A)).json.data.retired;
+  check("状态里只有最近换下的那一个带 grace_until", statusRows.filter((r) => r.grace_until).length === 1 &&
+    statusRows.find((r) => r.grace_until)?.id === sha256hex(k2).slice(0, 12), JSON.stringify(statusRows));
+
+  check("前置：刚才用 k2 推的那条让创建者收到了宽限里的提醒", typeof t.record(k2)?.graceNoticedAt === "number", JSON.stringify(t.record(k2)));
+  const ended = await t.send("DELETE", `${t.base(A)}/key-grace`, { secret: A.secret });
+  check("★ 现在停用旧地址 → ended: true", ended.status === 200 && ended.json.data.ended === true && Math.abs(ended.json.data.retired_until - (Date.now() + 30 * DAY)) < 60_000, JSON.stringify(ended.json));
+  const beforeRejected = apns.length;
+  check("★ 旧地址马上回 410，指针删了，通道上不再记", (await t.send("GET", `/${k2}?body=x`)).status === 410 && !t.env.PIGEON_KV.store.has(`ch:${k2}`) && !chanOf(t, A).keyGrace);
+  check("★ 提前停用之后第一条被拒的推送也马上提醒创建者（宽限里提醒过也不耽误）",
+    apns.slice(beforeRejected).filter((r) => r.payload?.aps?.alert?.title === "旧地址还有人在用").length === 1,
+    JSON.stringify(apns.slice(beforeRejected).map((r) => r.payload?.aps?.alert?.title)));
+  check("停用之后照样能恢复", (await t.status(A)).json.data.retired.find((r) => r.id === sha256hex(k2).slice(0, 12))?.restorable === true);
+  const again = await t.send("DELETE", `${t.base(A)}/key-grace`, { secret: A.secret });
+  check("没有在宽限里的 → ended: false", again.status === 200 && again.json.data.ended === false, JSON.stringify(again.json));
+  check("GET …/key-grace → 405、…/key-grace/x → 404、没带凭据 → 401",
+    (await t.send("GET", `${t.base(A)}/key-grace`, { secret: A.secret })).status === 405 &&
+    (await t.send("DELETE", `${t.base(A)}/key-grace/x`, { secret: A.secret })).status === 404 &&
+    (await t.send("DELETE", `${t.base(A)}/key-grace`)).status === 401);
+
+  // 宽限里恢复别的旧地址：还在宽限里的那个随之停用
+  const k4 = await rotateKeeping(); // k3 进宽限
+  const back = await t.restore(A, { key: k2 });
+  check("★ 宽限里恢复别的旧地址 → 成功，宽限里的那个当场停用", back.status === 200 && (await t.keyOf(A)) === k2 &&
+    (await t.send("GET", `/${k3}?body=x`)).status === 410 && (await t.send("GET", `/${k4}?body=x`)).status === 410 && !chanOf(t, A).keyGrace, JSON.stringify(back.json));
+
+  // 删通道：宽限里的旧指针一起删
+  const extra = (await t.send("POST", `/account/${A.id}/channels`, { secret: A.secret, body: { name: "第二个" } })).json.data.channel;
+  const extraKey = extra.key ?? (await t.keyOf(A, extra.id));
+  await t.send("POST", `${t.base(A, extra.id)}/key`, { secret: A.secret, body: { grace_days: 7 } });
+  check("前置：第二个通道的旧地址在宽限里", t.env.PIGEON_KV.store.has(`ch:${extraKey}`));
+  const removed = await t.send("DELETE", t.base(A, extra.id), { secret: A.secret });
+  check("★ 删通道：宽限里的旧地址指针一起删，推不进来", removed.status === 200 && !t.env.PIGEON_KV.store.has(`ch:${extraKey}`) &&
+    (await t.send("GET", `/${extraKey}?body=x`)).status === 404, JSON.stringify(removed.json));
 }
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);

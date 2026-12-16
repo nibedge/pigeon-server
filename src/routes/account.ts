@@ -36,7 +36,7 @@ import {
   replacePrefs,
   REPORT_REASONS,
   roleOf,
-  rotateKey,
+  rotateChannelKey,
   sanitizePrefs,
   unblockOwner,
   updateAccount,
@@ -63,12 +63,14 @@ import {
   unban,
 } from "../groups";
 import { admitDevice, allowIp, forgetAccountDevices } from "../guard";
-import { forgetTokens, retireKey } from "../tokens";
-import { parsePolicy, suspensionRejection } from "../policy";
+import { forgetTokens, keyGracePlan, markGroupUpgrade, retireKey } from "../tokens";
+import { parsePolicy, requestedBurstSwitch, suspensionRejection } from "../policy";
 import { announceAck, buildPayload, cancelRepeat, defaultParamValue, deliver, PARAM_KEYS, pushHeaders } from "../push";
+import { saidBy, serverMessage } from "../servertext";
 import { onAckCallback } from "../receipts";
 import { clearMissed, deferAccountMissedClear, deferMissedClear } from "../missed";
 import { defaultsRejection, MAX_DEFAULT_VALUE } from "../actions";
+import { publicOrigin } from "../entrances";
 import { allow } from "../ratelimit";
 import { fail, ok, tooMany } from "../respond";
 import {
@@ -84,6 +86,7 @@ import {
 import type { Account, ApnsEnv, Channel, Device, Env, PushParams, Report, Watch } from "../types";
 import { watchDetails } from "../watchview";
 import { withStorageMutation } from "../mutation";
+import { isWristRegistration, parseWrist, probeWrist, pruneWrists, removeWrist, upsertWrist, WRIST_FULL, WRIST_MAINLAND, WRIST_TOKEN_INVALID, wristView } from "../wrist";
 
 /** 一个账号最多创建或加入的通道数 */
 const MAX_CHANNELS = 100;
@@ -108,8 +111,11 @@ interface DeviceInput {
  * 登记设备时 App 可以报的、旧版 App 不认得的推送（Device.supports）。别的一律不存：
  * - expiry：到期撤回（reason=expired）。认得它的 App 到点只拿掉过期的，收藏的、稍后处理的留着；
  *   1.1 (155) 把它当成发送方撤回，连收藏的一起删，所以只推给报了它的设备（见 push.ts runExpiries）
+ * - httpmedia：自己建的通道里 http 的图片、图标、链接铃声原样加载（App 开了 ATS 的 NSAllowsArbitraryLoads）。
+ *   1.1 (155) 只加载 https 的图片（局域网的 http 也不加载）、不播链接铃声：推给它的公网 http 地址换成 https，
+ *   局域网的、链接铃声在响应的 warnings 里告诉发送方（见 push.ts payloadForDevice、legacyMediaWarnings）
  */
-export const DEVICE_FEATURES = ["expiry"] as const;
+export const DEVICE_FEATURES = ["expiry", "httpmedia"] as const;
 
 function parseDevice(input: DeviceInput): Device | string {
   const token = (input.device_token ?? "").trim();
@@ -187,6 +193,9 @@ async function accountView(env: Env, account: Account) {
     account_id: account.id,
     name: account.name,
     prefs: account.prefs ?? {},
+    // 这台服务端存、也照办接收方的规则（prefs.groups、levelSounds、channelSoundsFirst）。新版 App 凭它认，不再从回来的偏好里猜：
+    // 补丁里的条目被清洗掉（免打扰按服务端的钟已经到点、通道已经不在账号里）时偏好里一项都不剩，猜的话会把这台服务端当成不支持
+    receiver_rules: true,
     // 只回还在列表里的通道的密钥；已经退出的群，它的密钥没有理由再发给设备
     wrapped_keys: Object.fromEntries(
       Object.entries(account.wrappedKeys ?? {}).filter(([id]) => visible.has(id)),
@@ -205,6 +214,8 @@ async function accountView(env: Env, account: Account) {
       // 开着离线补收（见 missed.ts）。没开、旧 App 登记的设备没有这个字段
       ...(d.missed ? { missed: true } : {}),
     })),
+    // 替 iPhone 登记了的 Apple Watch（见 wrist.ts）。没有就不带这个字段：旧版 App 看到的响应和原来一样
+    ...(account.wrists?.length ? { wrists: wristView(account) } : {}),
     channels: channels.map((c) => channelView(c, account.id, stats.get(c.id))),
   };
 }
@@ -488,6 +499,8 @@ export async function handleAddDevice(
   const auth = await requireAuth(request, env, accountId);
   if (auth instanceof Response) return auth;
   const body = await readJSON(request);
+  // iPhone 替配对的 Apple Watch 登记（platform: watchOS）：手表另记一处，不进设备列表（见 wrist.ts）
+  if (isWristRegistration(body)) return addWrist(env, auth, body);
   const device = parseDevice(body);
   if (typeof device === "string") return fail(400, device);
   const reclaim = body.reclaim === true;
@@ -506,6 +519,28 @@ export async function handleAddDevice(
   upsertDevice(auth, device, { renew: reclaim });
   await putAccount(env, auth);
   await admission.commit(auth.id);
+  return ok(await accountView(env, auth));
+}
+
+/**
+ * 替手表登记：令牌是新的、或者换了环境，先用手表的主题验一下（Apple 说无效就不收）；
+ * 和记着的一模一样就不写账号（App 每次启动都会来一次）。手表不占设备名额、不过设备准入（guard.ts）：
+ * 它跟着一台已经在账号里的 iPhone，账号 secret 也只在那台 iPhone 上
+ */
+async function addWrist(env: Env, auth: Account, body: Record<string, unknown>): Promise<Response> {
+  // 大陆服务的隐私政策还没写手表：不收、不验、不存（App 把 403 当登记失败，设置里显示这句原因）
+  if (env.DEPLOYMENT_REGION === "mainland") return fail(403, WRIST_MAINLAND, { reason: "wrist_unavailable" });
+  const wrist = parseWrist(body, auth);
+  if (typeof wrist === "string") return fail(400, wrist);
+  const pruned = pruneWrists(auth);
+  const known = auth.wrists?.find((w) => w.token === wrist.token);
+  if ((!known || known.env !== wrist.env) && (await probeWrist(env, wrist)) === "invalid") {
+    return fail(400, WRIST_TOKEN_INVALID);
+  }
+  const change = upsertWrist(auth, wrist);
+  if (change === "full") return fail(409, WRIST_FULL);
+  if (change === "changed") await clearDeadToken(env, wrist.token);
+  if (change === "changed" || pruned) await putAccount(env, auth);
   return ok(await accountView(env, auth));
 }
 
@@ -532,12 +567,21 @@ export async function handleRemoveDevice(
     (d) => d.token === token || (token.length >= 12 && d.token.startsWith(token)),
   );
   const [removed] = matches;
-  if (!removed) return fail(404, "这台设备不在账号里");
+  if (!removed) {
+    // 不是 iPhone，可能是替它登记的手表（关掉手表推送、手表上删了 App）：只摘掉，不立墓碑 —— 手表没有账号凭据，回不来
+    if (removeWrist(auth, token)) {
+      await putAccount(env, auth);
+      return ok(await accountView(env, auth));
+    }
+    return fail(404, "这台设备不在账号里");
+  }
   if (matches.length > 1) return fail(400, "这个前缀对应了不止一台设备，请给出完整 token");
   // 先立墓碑再摘设备：墓碑没立成就整个报错，用户重试一次两样都做全；反过来的话，
   // 摘成了、墓碑没立成，重试只会得到 404，而那台设备下次打开 App 又静默回来了
   if (request.headers.get("x-pigeon-client")) await markRemovedDevice(env, auth.id, removed.token);
   auth.devices = auth.devices.filter((d) => d !== removed);
+  // 替这台 iPhone 登记的手表一起摘掉
+  pruneWrists(auth);
   await putAccount(env, auth);
   // 离线补收替它存着的消息：设备都不在账号里了，不等它们过期。删不掉也不影响移除（最多 72 小时自己过期）。
   // 正在别处推的几条读到的还是移除之前的账号，会再存进来：过一会儿 cron 再删一遍（见 missed.ts deferMissedClear）
@@ -582,6 +626,9 @@ export function groupMessagesRetired(): Response {
   return fail(403, "群组只接收推送，不能在群里发消息。", { reason: "group_messages_retired" });
 }
 
+/** 想给群组开高频通道。reason 给程序认（burst_personal_only），message 原样显示给人看 */
+export const BURST_PERSONAL_ONLY = "高频通道只能在自己的个人通道上开：群里的每条推送都会响在每个成员的手机上";
+
 /** PATCH /account/{id}/channels/{cid} —— 仅创建者 */
 export async function handleUpdateChannel(
   request: Request,
@@ -613,12 +660,23 @@ export async function handleUpdateChannel(
     const rejected = defaultsRejection(submitted, new URL(request.url).host, e2eOnly, willBeGroup && !unchangedActions);
     if (rejected) return fail(400, rejected);
   }
+  // 高频开关：只有个人通道能开。看这次请求之后是不是群（同一个请求里一边设成群组、一边打开的也拦下），
+  // 同样放在升级成群之前。关掉（burst: false）谁都拦不着。开关可以写在顶层或 policy 里（见 requestedBurstSwitch）
+  const asked = requestedBurstSwitch(body);
+  const groupAfter = body.group === true || isGroupChannel(body.group === false ? { ...channel, group: undefined } : channel);
+  if (asked === true && groupAfter) return fail(400, BURST_PERSONAL_ONLY, { reason: "burst_personal_only" });
+  // 部署里没有高频的限流绑定（旧的 wrangler.toml、没配的自建）：开了也照普通通道算（见 push.ts pushLimits），
+  // 所以不存，当关掉办 —— 存下了 App 就显示开着、说约 300 / 1200，实际却按 60 / 300 拦。
+  // 回去的通道视图里没有它，App 照「服务器暂不支持高频通道」说一声
+  const burst = asked === true && !env.RL_PUSH_BURST ? false : asked;
 
   if (env.SECURITY) {
     if (body.group === false && isGroupChannel(channel)) throw new SecurityGateError("group_scope_permanent", "群组不能改回个人通道，请另建个人通道");
     if (body.group === true) { await requireGroupIdentity(env, auth.id); await promoteGroupChannel(env, channel); }
     else if (isGroupChannel(channel)) await requireGroupIdentity(env, auth.id);
   }
+  // 这次是不是把个人通道设成了群组（大陆部署上面已经升级过，这里看到的已经是群）：是的话之前换下的地址不能再恢复
+  const wasGroup = isGroupChannel(channel);
   if (typeof body.name === "string") {
     channel.name = body.name.trim().slice(0, 40) || channel.name;
   }
@@ -660,8 +718,24 @@ export async function handleUpdateChannel(
     // 显式传 null 表示清空，传对象表示替换 —— 不做深合并，
     // 否则用户没法把已经设过的免打扰时段取消掉。
     const policy = parsePolicy(body.policy);
+    // 高频开关不随整份替换走：请求里没写 burst（1.1 (155) 的 App 存免打扰、去重时从来不带它，传 null 清空策略的也一样）
+    // 就留着原来的；写了 false 才关。parsePolicy 只认得出 true，「没写」和「写了 false」在它那里是一回事
+    if (burst ?? (channel.policy?.burst === true)) policy.burst = true;
+    else delete policy.burst;
+    channel.policy = Object.keys(policy).length > 0 ? policy : undefined;
+  } else if (burst !== undefined) {
+    // 只拨开关（顶层的 burst）：别的策略一项不动
+    const { burst: _old, ...rest } = channel.policy ?? {};
+    const policy = burst ? { ...rest, burst: true } : rest;
     channel.policy = Object.keys(policy).length > 0 ? policy : undefined;
   }
+  // 变成了群组（这次设成群组，或者早就有人加入）：留着的高频开关一并去掉。投递时群组本来就不按它算（见 push.ts pushLimits），
+  // 去掉是为了不让它在成员都退出之后又悄悄生效
+  if (groupAfter && channel.policy?.burst) {
+    const { burst: _off, ...rest } = channel.policy;
+    channel.policy = Object.keys(rest).length > 0 ? rest : undefined;
+  }
+  if (!wasGroup && isGroupChannel(channel)) await markGroupUpgrade(env, channel);
   await putChannel(env, channel);
   // 设为群组时 App 先请人确认使用条款
   if (acceptTerms(auth, body)) await putAccount(env, auth);
@@ -708,7 +782,11 @@ export async function handleRemoveChannel(
 
 /**
  * POST /account/{id}/channels/{cid}/key —— 换 key，旧地址立即作废。仅创建者。
- * 旧地址留 30 天墓碑：还在用它的来源收到 410「地址已停用」，创建者一天最多收到一次提醒（见 tokens.ts）
+ * 旧地址留 30 天墓碑：还在用它的来源收到 410「地址已停用」，创建者一天最多收到一次提醒（见 tokens.ts）。
+ * 这 30 天里还能撤销更换、恢复旧地址（见 routes/keyrestore.ts）
+ *
+ * 请求体可选 { "grace_days": 7 }：旧地址再用 7 天（个人通道才给，说了 "leaked": true 的不给，见 tokens.ts keyGracePlan）。
+ * 留了的回 grace_until（旧地址停用的时刻）；要了却没留的回 grace_refused 说为什么。老 App 什么都不带，照旧立即停用
  */
 export async function handleRotateKey(
   request: Request,
@@ -720,11 +798,16 @@ export async function handleRotateKey(
   if (auth instanceof Response) return auth;
   const channel = await requireChannel(env, auth, channelId, true);
   if (channel instanceof Response) return channel;
-  const oldKey = channel.key;
-  const key = await rotateKey(env, channel);
+  const now = Date.now();
+  const plan = keyGracePlan(await readJSON(request), channel, now);
+  // 换下的以加锁之后真正换下的为准：另一台设备同时在换时，它不是这里先前读到的 channel.key（见 db.ts rotateChannelKey）
+  const { key, replaced } = await rotateChannelKey(env, channel, undefined, plan.until);
+  // 留没留以换完的通道为准：换的那一刻通道可能刚变成群组（见 db.ts rotateKey）
+  const kept = channel.keyGrace?.until;
   // 墓碑立不成不影响换地址：旧地址照样推不进来，只是回的是 404
-  await retireKey(env, channel, oldKey).catch(() => {});
-  return ok({ key });
+  await retireKey(env, channel, replaced, now, "rotate", kept).catch(() => {});
+  const refused = plan.refused ?? (plan.until !== undefined && kept === undefined ? "group" : undefined);
+  return ok({ key, ...(kept !== undefined ? { grace_until: kept } : {}), ...(refused ? { grace_refused: refused } : {}) });
 }
 
 /** 一个通道最多留几步换群密钥的包裹。成员的设备隔了这么多次都没打开过 App，就只能请群主重新邀请 */
@@ -813,8 +896,9 @@ export async function handleCreateInvite(
   return ok({
     code: invite.code,
     expires_at: invite.expiresAt,
-    // 发到聊天软件里用网页链接：pigeon:// 在聊天软件里不会变成可点的链接
-    link: `${new URL(request.url).origin}/i/${invite.code}`,
+    // 发到聊天软件里用网页链接：pigeon:// 在聊天软件里不会变成可点的链接。
+    // App 经备用入口来要的也写主地址：通用链接只挂在主域名上，旧版 App 也只认得主地址的邀请（见 entrances.ts）
+    link: `${publicOrigin(new URL(request.url))}/i/${invite.code}`,
     app_link: `pigeon://invite?c=${invite.code}`,
   });
 }
@@ -1089,9 +1173,11 @@ async function notifyOwnerOfJoin(env: Env, channel: Channel, member: Account): P
     channel = await authorizeChannelInteraction(env, channel, member.id, true);
     const owner = await getAccount(env, channel.ownerId);
     if (!owner || owner.devices.length === 0) return;
+    // 标题是群名；正文带本地化的键，群主的 App 按自己的语言显示（见 servertext.ts）。
+    // 没起名字的成员用「成员·%@ 加入了群组」，「成员」跟着翻译（见 saidBy）
     const params: PushParams = {
       title: channel.name,
-      body: `${displayName(member)} 加入了群组`,
+      ...serverMessage(null, saidBy("%@ 加入了群组", displayName(member))),
       level: "passive",
       id: newId(),
     };
@@ -1285,7 +1371,8 @@ export async function handleUnblock(
 // ── 网站监控 ────────────────────────────────────────────────────────
 
 /**
- * 心跳的报到地址按请求自己的来源拼：从备用的 workers.dev 入口进来的，拿到的也是那个域名下的地址。
+ * 心跳的报到地址按请求的来源拼（origin 由调用方经 entrances.ts publicOrigin 给出）：从官方备用入口进来的写主域名
+ * —— 这个地址会抄进 crontab、中继配置里一直用。从 workers.dev 别名进来的，拿到的仍是那个域名下的地址。
  * 只回给创建者 —— 这个地址就是凭据，拿到它就能替任务报平安。
  */
 export function watchView(watch: Watch, origin: string) {
@@ -1327,7 +1414,7 @@ export async function handleListWatches(request: Request, env: Env, accountId: s
   const auth = await requireAuth(request, env, accountId);
   if (auth instanceof Response) return auth;
   const watches = await listWatches(env, auth.id);
-  const origin = new URL(request.url).origin;
+  const origin = publicOrigin(new URL(request.url));
   const now = Date.now();
   return ok({ watches: await Promise.all(watches.map(async (w) => ({ ...watchView(w, origin), ...(await watchDetails(w, now)) }))) });
 }
@@ -1350,7 +1437,7 @@ export async function handleCreateWatch(request: Request, env: Env, accountId: s
   if (channel.policy?.e2eOnly) return fail(400, WATCH_NEEDS_PLAINTEXT);
 
   const watch = await createWatch(env, auth.id, parsed);
-  return ok({ watch: { ...watchView(watch, new URL(request.url).origin), ...(await watchDetails(watch)) } });
+  return ok({ watch: { ...watchView(watch, publicOrigin(new URL(request.url))), ...(await watchDetails(watch)) } });
 }
 
 /** DELETE /account/{id}/watches/{wid} */

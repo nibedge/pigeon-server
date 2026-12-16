@@ -389,7 +389,7 @@ console.log("\n★ 删掉的令牌、换掉的地址：410，并告诉群主（�
   check("★ 删掉的令牌 → 410，请向群主要新地址", first.result.status === 410 && first.result.json?.message?.includes("请向他要新的地址"), first.result.text);
   expectRings("★ 只提醒群主（两台都到），静默", first.sent, [[O, "静默"]]);
   const notice = first.sent[0]?.payload;
-  check("提醒写明哪个令牌、从哪来，归到这个群", notice?.aps.alert.title === "删掉的发送令牌还有人在用" && notice.aps.alert.body.includes("「旧路由器」") && notice.aps.alert.body.includes("路径式推送，Wget/1.21.4") && notice.channel_id === gid, JSON.stringify(notice?.aps.alert));
+  check("提醒写明哪个令牌、从哪来，归到这个群", notice?.aps.alert.title === "删掉的发送令牌还有人在用" && notice.aps.alert.body.includes("「旧路由器」") && notice.aps.alert.body.includes("/{key} · Wget/1.21.4") && notice.channel_id === gid, JSON.stringify(notice?.aps.alert));
   check("提醒里没有令牌本身", !JSON.stringify(notice).includes(doomed.value));
   const second = await capture(() => call("GET", `/${doomed.value}/y`));
   check("★ 当天再用：照样 410，不再提醒", second.result.status === 410 && second.sent.length === 0);
@@ -402,7 +402,7 @@ console.log("\n★ 删掉的令牌、换掉的地址：410，并告诉群主（�
   const old = await capture(() => call("POST", `/${oldKey}`, { body: { body: "旧脚本" }, headers: { "user-agent": "curl/8.4.0" } }));
   check("★ 旧地址 → 410「地址已停用：请到 App 里复制新地址」", old.result.status === 410 && old.result.json?.message === "地址已停用：请到 App 里复制新地址", old.result.text);
   expectRings("★ 群主两台各收到一条静默提醒，成员一条都没有", old.sent, [[O, "静默"]]);
-  check("提醒说的是旧地址、来源是 curl", old.sent[0]?.payload.aps.alert.title === "旧地址还有人在用" && old.sent[0].payload.aps.alert.body.includes("路径式推送，curl/8.4.0"), JSON.stringify(old.sent[0]?.payload.aps.alert));
+  check("提醒说的是旧地址、来源是 curl", old.sent[0]?.payload.aps.alert.title === "旧地址还有人在用" && old.sent[0].payload.aps.alert.body.includes("/{key} · curl/8.4.0"), JSON.stringify(old.sent[0]?.payload.aps.alert));
   const hook = await capture(() => call("POST", `/hook/${oldKey}/github`, { body: {} }));
   check("★ 同一天从 /hook 再用：410，不再提醒", hook.result.status === 410 && hook.sent.length === 0, hook.result.text);
   const batch = await capture(() => call("POST", "/push", { body: { device_key: oldKey, body: "x" } }));

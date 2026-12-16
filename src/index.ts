@@ -27,15 +27,17 @@ import { allowIp } from "./guard";
 import { routeOutboundForTests } from "./testoutbound";
 import { SENDER_SCRIPT } from "./generated/sender";
 import { WRAPPER_SCRIPT } from "./generated/wrapper";
+import { RELAY_SCRIPT, RELAY_SHA256 } from "./generated/relay";
 import { invitePage, rateLimitedInvitePage } from "./invite";
 import { connectPage } from "./connect";
 import { plaintextNotes, plaintextRejection, suspensionRejection } from "./policy";
 import { isPreviewRequest } from "./preview";
 import { publicDocsRedirect, publicPageResponse, siteLanguage } from "./publicsite";
+import { batchKeyLimit, enqueueBatch, handleBatchQueue, handleBatchStatus, hasBatchQueue, pushEntries, resolveBatch, tooManyKeysMessage } from "./batch";
 import {
   allowKeyMiss,
   BATCH_BUDGET,
-  batchCost,
+  collectBatch,
   collectRequest,
   deliver,
   hasContent,
@@ -43,17 +45,17 @@ import {
   isRetraction,
   KEY_MISS_MESSAGE,
   MAX_BATCH_KEYS,
-  OVER_BUDGET_MESSAGE,
-  paramsFromJson,
+  overBudgetMessage,
+  advertisedLimits,
   pushGate,
+  pushLimits,
   rawPathText,
   reportFields,
   RETRACT_NEEDS_ID,
   throttledMessage,
-  withDefaults,
   type DeliverOptions,
 } from "./push";
-import { rateLimited } from "./ratelimit";
+import { rateLimited, rateLimitPolicy, withRateLimit, type PushTier } from "./ratelimit";
 import { isOwnOutbound } from "./receipts";
 import { fail, html, ok, PAGE_CACHE, scriptHash } from "./respond";
 import { SEND_SCRIPT, sendPage } from "./send";
@@ -95,9 +97,11 @@ import {
 import { handleHeartbeat } from "./routes/heartbeat";
 import { handleCheckWatch, handlePatchWatch, handleWatchHistory } from "./routes/watches";
 import { handleTokenPage, handleTokens } from "./routes/tokens";
-import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal, type Sender } from "./tokens";
+import { handleEndKeyGrace, handleKeyRestore, handleKeyStatus } from "./routes/keyrestore";
+import { limitToToken, noteOldKeyUse, oldKeyNotes, resolveSender, retiredMessage, senderOptions, senderRefusal } from "./tokens";
 import { handleActivityStartToken, handleActivityToken } from "./routes/live";
 import { handleMissed, handleReceived } from "./routes/missed";
+import { wristWork } from "./wrist";
 import { handleHook } from "./routes/hook";
 import { handleMcp } from "./routes/mcp";
 import { handleRobotMirror, handleRobotPush, peekRobotBody } from "./routes/robot";
@@ -126,10 +130,13 @@ const CORS = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   // x-pigeon-client：App 在每个请求上标明自己的版本，只读不强制。
-  // mcp-*：在浏览器里跑的 MCP 客户端要带这几个头（见 routes/mcp.ts）
+  // mcp-*：在浏览器里跑的 MCP 客户端要带这几个头（见 routes/mcp.ts）。
+  // title … id：推送的参数也能写在请求头里（见 push.ts HEADER_PARAMS），网页里调用时预检要放行
   "access-control-allow-headers":
-    "content-type, authorization, x-pigeon-client, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, last-event-id",
+    "content-type, authorization, x-pigeon-client, mcp-protocol-version, mcp-method, mcp-name, mcp-session-id, last-event-id, title, subtitle, priority, tags, click, id",
   "access-control-max-age": "86400",
+  // 网页里的脚本读得到这几个回应头：被限流时等多久、这个通道每分钟的两档（见 ratelimit.ts withRateLimit）
+  "access-control-expose-headers": "retry-after, ratelimit, ratelimit-policy",
 };
 
 function withCors(res: Response): Response {
@@ -234,175 +241,90 @@ function withTiming(res: Response, startedAt: number, deliverMs?: number): Respo
   return res;
 }
 
-interface BatchOutcome {
-  key: string;
-  id?: string;
-  delivered: number;
-  suppressed?: "duplicate";
-  quieted?: true;
-  muted?: number;
-  repeat?: { every: number; until: number; id: string };
-  repeat_skipped?: string;
-  retracted?: true;
-  truncated?: true;
-  warnings?: string[];
-  error?: string;
-}
-
-/** 批量里一个 key 没推成的原因分类：整批都是同一类时，状态码跟着它走。gone：换掉、删掉的地址 */
-type BatchFailure = "tooLarge" | "limited" | "gone" | "upstream" | "other";
-
-/** key 或发送令牌背后的通道和接收者（见 tokens.ts resolveSender） */
-type Resolved = Sender;
-
-/** 查整批 key 时一次并发几个：太多了超预算时白读的多，太少了一批 20 个要排很久 */
-const RESOLVE_CONCURRENCY = 5;
-
 /**
- * 先把整批 key 查一遍、估一遍开销，一条都不推。几个一组并发地查，查到超预算就停手 ——
- * 拿一堆大群的 key 来的请求，在这一步花掉的读取也有上限
- */
-async function resolveBatch(
-  env: Env,
-  keys: string[],
-): Promise<{ entries: { key: string; found: Resolved | null }[]; overBudget: boolean }> {
-  const entries: { key: string; found: Resolved | null }[] = [];
-  let cost = 0;
-  for (let i = 0; i < keys.length; i += RESOLVE_CONCURRENCY) {
-    const chunk = keys.slice(i, i + RESOLVE_CONCURRENCY);
-    const found = await Promise.all(chunk.map((key) => resolveSender(env, key)));
-    chunk.forEach((key, j) => {
-      const hit = found[j] ?? null;
-      cost += hit ? batchCost(hit.channel, hit.recipients) : 1;
-      entries.push({ key, found: hit });
-    });
-    if (cost > BATCH_BUDGET) return { entries, overBudget: true };
-  }
-  return { entries, overBudget: false };
-}
-
-/**
- * POST /push —— JSON 请求体里带 device_key 或 device_keys 的批量接口。App 的「推一条试试」、快捷指令也走这里。
+ * POST /push —— 带 device_key 或 device_keys 的批量接口。App 的「推一条试试」、快捷指令也走这里。
  *
- * 参数和路径式推送同一套解析（别名、开关、markdown），每个 key 各自合上自己通道的默认值、各自检查。
+ * 请求和路径式推送同一套解析（JSON、表单、multipart、纯文字里的 JSON；query、请求头；别名、开关、markdown，见 push.ts collectBatch），
+ * key 写在请求体、地址上的 ?device_key= 或者 Authorization: Bearer 里。每个 key 各自合上自己通道的默认值、各自检查，
+ * 结果逐个列在 results 里，各带一个 code（单推这个 key 会回的状态码）。
  * 被去重压掉的算收下了，不算失败 —— 和路径式一样：回 4xx 的话发送方会一直重试，越重试越重复。
+ * 响应的形状不变：App 的「推一条试试」和快捷指令读的就是它。
+ * 超过 28 个（最多 500 个）、或者一批牵涉的人和设备太多的：部署里开了后台排队就回 202 和批次编号，
+ * 在后台分段推（见 batch.ts）；没开照旧回 400。大陆运行时最多 500 个当场推完
  */
 async function handleJsonPush(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const startedAt = Date.now();
+  const url = new URL(request.url);
   // 自建实例的域名：按钮和回调地址不能指回 Pigeon 自己（见 actions.ts urlProblem）
-  const host = new URL(request.url).host;
-  let payload: Record<string, unknown>;
+  const host = url.host;
+  // 声明的长度已经超了：不必读
+  if (declaredTooLarge(request)) return bodyTooLarge();
+  let batch;
   try {
-    payload = JSON.parse(await readBodyText(request)) as Record<string, unknown>;
+    batch = await collectBatch(request, url);
   } catch (err) {
     if (err instanceof BodyTooLarge) return bodyTooLarge();
-    return fail(400, "请求体不是合法的 JSON");
+    throw err;
   }
-  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return fail(400, "请求体不是合法的 JSON");
+  if (batch.rejected) return fail(400, batch.rejected);
+  const { own, warnings } = batch;
 
-  const single = typeof payload.device_key === "string" ? [payload.device_key] : [];
-  const many = Array.isArray(payload.device_keys)
-    ? payload.device_keys.filter((k): k is string => typeof k === "string")
-    : [];
-  const keys = [...new Set([...single, ...many])];
+  const keys = [...batch.keys];
   const bearer = bearerKey(request);
   if (keys.length === 0 && bearer) keys.push(bearer);
 
-  if (keys.length === 0) return fail(400, "缺少 device_key 或 device_keys");
-  if (keys.length > MAX_BATCH_KEYS) return fail(400, `一次最多推 ${MAX_BATCH_KEYS} 个 key，请分批发送`);
+  if (keys.length === 0) {
+    // 请求体没读懂（写坏的 JSON 之类）：把原因一起说出来
+    return fail(400, warnings.length ? `缺少 device_key 或 device_keys：${warnings.join("；")}` : "缺少 device_key 或 device_keys");
+  }
+  // 上限：同步推的 28 个；开了后台排队、或者是大陆运行时（没有子请求上限）的 500 个（见 batch.ts batchKeyLimit）
+  const limit = batchKeyLimit(env);
+  if (keys.length > limit) return fail(400, tooManyKeysMessage(limit));
+  const mainland = env.DEPLOYMENT_REGION === "mainland";
+  const queued = !mainland && hasBatchQueue(env);
+  const ignored = [...ignoredParams(own), ...batch.ignored];
+  const job = { own, warnings, host };
+  // 超过同步上限的交给后台排队：回 202 和批次编号，GET /push/batch/{编号} 查结果
+  if (queued && keys.length > MAX_BATCH_KEYS) return enqueueBatch(env, request, url, keys, job, ignored);
 
-  const own = paramsFromJson(payload);
-  const { entries, overBudget } = await resolveBatch(env, keys);
-  if (overBudget) return fail(400, OVER_BUDGET_MESSAGE);
+  const { entries, overBudget, fit } = await resolveBatch(env, keys, own, mainland ? Infinity : BATCH_BUDGET);
+  // 一批牵涉的人和设备太多、一次请求推不完：开了后台排队的照样排进去，没开的整批拒掉，说清楚放得下前几个
+  // （整批已经查过一遍、有存在的 key，排队前不必再抽查）
+  if (overBudget) return queued ? enqueueBatch(env, request, url, keys, job, ignored, { probed: true }) : fail(400, overBudgetMessage(fit));
 
-  const failures = new Map<string, BatchFailure>();
-  const failed = (key: string, error: string, kind: BatchFailure = "other"): BatchOutcome => {
-    failures.set(key, kind);
-    return { key, delivered: 0, error };
-  };
-
-  const outcomes = await Promise.all(
-    entries.map(async ({ key, found }): Promise<BatchOutcome> => {
-      if (!found) {
-        if (!(await allowKeyMiss(env, request))) return failed(key, KEY_MISS_MESSAGE, "limited");
-        const gone = await retiredMessage(env, key, request, "批量接口 /push");
-        if (gone) return failed(key, gone, "gone");
-        return failed(key, "key 不存在");
-      }
-      const { channel, recipients } = found;
-      const suspended = suspensionRejection(channel);
-      if (suspended) return failed(key, suspended);
-      // 发送令牌自己的关卡：停用、每分钟上限（见 tokens.ts）。用 key 推的直接放过
-      const refused = await senderRefusal(env, found);
-      if (refused) return failed(key, refused.message, refused.status === 429 ? "limited" : "other");
-      const gate = await pushGate(env, channel, recipients);
-      if (gate === "hard") return failed(key, throttledMessage(channel, Boolean(env.RL_PUSH_HARD)), "limited");
-
-      const limited = limitToToken(withDefaults(channel, own), found.token);
-      const merged = limited.params;
-      if (isRetraction(merged) && !merged.id) return failed(key, RETRACT_NEEDS_ID);
-      if (!hasContent(merged)) return failed(key, "没有内容可推 —— 给个 body（或 title）");
-      const rejection = plaintextRejection(channel, merged, own);
-      if (rejection) return failed(key, rejection);
-      // 自定义按钮 / 回调地址写错了：当场回绝，别推一条没有按钮的通知让发送方到手机上才发现
-      const badAction = interactionRejection(channel, own, host, found.token);
-      if (badAction) return failed(key, badAction);
-      // 群组的明文推送过一遍违禁词表（见 contentfilter.ts）
-      const blocked = await contentRejection(env, channel, merged);
-      if (blocked) return failed(key, blocked);
-
-      const report = await deliver(env, channel, recipients, merged, {
-        ...senderOptions(found.token, channel),
-        ...(gate === "soft" ? { throttled: true } : {}),
-        defer: deferWith(ctx),
-      });
-      report.warnings = [...limited.warnings, ...plaintextNotes(channel, own), ...(report.warnings ?? [])];
-      if (report.rejection) return failed(key, report.rejection.message, "tooLarge");
-      const common = {
-        key,
-        ...(report.messageId ? { id: report.messageId } : {}),
-        ...(report.truncated ? { truncated: true as const } : {}),
-        ...(report.retracted ? { retracted: true as const } : {}),
-        ...(report.repeatSkipped ? { repeat_skipped: `${report.repeatSkipped}_limit` } : {}),
-        ...(report.warnings?.length ? { warnings: report.warnings } : {}),
-        ...(report.live ? { live: report.live } : {}),
-      };
-      if (report.suppressed) return { ...common, delivered: 0, suppressed: "duplicate" };
-      const { delivered, results } = report;
-      if (delivered === 0) {
-        const explained = results.length ? explainFailures(results) : null;
-        failures.set(key, explained?.status === 502 ? "upstream" : "other");
-        return { ...common, delivered, error: explained?.message ?? "没有可用设备" };
-      }
-      return {
-        ...common,
-        delivered,
-        ...(report.quieted ? { quieted: true as const } : {}),
-        ...(report.muted ? { muted: report.muted } : {}),
-        ...(report.repeat ? { repeat: report.repeat } : {}),
-      };
-    }),
-  );
+  // 不止一个 key 的：一个 key 出了异常只记它自己失败（见 batch.ts pushEntries），不然整批回 5xx、其余的却已推出，
+  // 发送方照着重试，每个人收两遍（大陆一次最多 500 个）。只推一个 key 的照旧交给兜底
+  const { outcomes, failures } = await pushEntries(env, entries, job, { request, via: "/push" }, deferWith(ctx), { contain: keys.length > 1 });
 
   const delivered = outcomes.reduce((sum, o) => sum + o.delivered, 0);
+  // 整批推的通道额度都一样（多半如此）才带 RateLimit-Policy：几个通道各是各的数，一个头说不清。
+  // 不带 RateLimit：哪一档用完了是各个 key 自己的事，看 results 里的 throttled 和 code
+  // 部署里没有限流绑定（谁也不拦）就不报（见 push.ts advertisedLimits）
+  const tier = sharedTier(entries.flatMap(({ found }) => (found && env.RL_PUSH ? [pushLimits(env, found.channel)] : [])));
   if (failures.size === outcomes.length) {
     const kinds = new Set(failures.values());
     const first = outcomes[0]?.error ?? "推送失败";
     // 整批都是同一类原因时，状态码跟着它走：内容太长 413（该缩短内容，不是换 key 重试）、限流 429（该等一会儿）
     if (kinds.size === 1 && kinds.has("tooLarge")) return fail(413, first, outcomes);
-    if (kinds.size === 1 && kinds.has("limited")) return rateLimited(first);
+    if (kinds.size === 1 && kinds.has("limited")) return withRateLimit(rateLimited(first), tier);
     if (kinds.size === 1 && kinds.has("gone")) return fail(410, first, outcomes);
     // Apple 或服务端自己的问题：和路径式一样回 502。回 4xx 的话，发送方会当成请求写错了，这条就此丢掉
     if (kinds.size === 1 && kinds.has("upstream")) return fail(502, first, outcomes);
     return fail(400, `全部推送失败：${first}`, outcomes);
   }
   const allSuppressed = outcomes.every((o) => o.suppressed);
-  return withTiming(ok({
+  return withRateLimit(withTiming(ok({
     delivered,
     results: outcomes,
-    ignored: ignoredParams(own),
+    // 别家推送服务特有的参数（见 compat/params.ts）也列进去（同路径式）
+    ignored,
     ...(allSuppressed ? { suppressed: "duplicate" } : {}),
-  }), startedAt);
+  }), startedAt), tier);
+}
+
+/** 这几个通道的额度都一样时给出那一档；各不相同、或者一个都没查到，给 undefined */
+function sharedTier(tiers: PushTier[]): PushTier | undefined {
+  return new Set(tiers.map(rateLimitPolicy)).size === 1 ? tiers[0] : undefined;
 }
 
 /**
@@ -425,18 +347,22 @@ async function handlePathPush(
   if (!resolved) {
     if (!(await allowKeyMiss(env, request))) return rateLimited(KEY_MISS_MESSAGE);
     // 换掉的地址、删掉的发送令牌：说清楚是停用了，不让人以为是自己抄错了（见 tokens.ts）
-    const gone = await retiredMessage(env, key, request, "路径式推送");
+    const gone = await retiredMessage(env, key, request, "/{key}");
     if (gone) return fail(410, gone);
     return fail(404, "这个 key 不存在。先在 App 里注册，或检查有没有拼错");
   }
   const { channel, recipients } = resolved;
+  // 换下来、还在「再用 7 天」里的旧地址：照常推，提醒创建者（一天最多一次，见 tokens.ts）
+  await noteOldKeyUse(env, resolved, request, "/{key}");
   const suspended = suspensionRejection(channel);
   if (suspended) return fail(403, suspended);
   const refused = await senderRefusal(env, resolved);
   if (refused) return refused.status === 429 ? rateLimited(refused.message) : fail(refused.status, refused.message);
   // 限流放在读请求体之前：失控的脚本连请求体都不必读。超过软上限的照收、静默送达（见 push.ts pushGate）
   const gate = await pushGate(env, channel, recipients);
-  if (gate === "hard") return rateLimited(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
+  // 这个通道每分钟的两档（高频通道的数不同）：拒收的话、RateLimit-Policy 头都按它说
+  const limits = pushLimits(env, channel);
+  if (gate === "hard") return rateLimited(throttledMessage(channel, limits), RATE_WINDOW_SECONDS, limits);
 
   let collected;
   try {
@@ -470,10 +396,11 @@ async function handlePathPush(
     defer: deferWith(ctx),
   });
   const deliverMs = Date.now() - deliverStarted;
-  const timed = (res: Response) => withTiming(res, startedAt, deliverMs);
+  // 投递之后的回应都带 Server-Timing 和 RateLimit-Policy；这条是超过照常响的额度、静默送达的，再带 RateLimit（"ring" 用完了）
+  const timed = (res: Response) => withRateLimit(withTiming(res, startedAt, deliverMs), advertisedLimits(env, limits), gate === "soft" ? "ring" : undefined);
   const { results, delivered } = report;
   // 解析请求时的提示排在前面：它们说的是「你发来的东西」，截断之类说的是「推出去的样子」
-  report.warnings = [...warnings, ...limited.warnings, ...plaintextNotes(channel, own), ...(report.warnings ?? [])];
+  report.warnings = [...warnings, ...limited.warnings, ...plaintextNotes(channel, own), ...oldKeyNotes(resolved), ...(report.warnings ?? [])];
   // 别家推送服务特有的参数（见 compat/params.ts）也列进去
   const ignored = [...ignoredParams(own), ...collected.ignored];
 
@@ -530,7 +457,10 @@ async function handlePathPush(
  *   POST   /account/{id}/channels
  *   PATCH  /account/{id}/channels/{cid}                 仅创建者
  *   DELETE /account/{id}/channels/{cid}                 创建者=删除，成员=退出
- *   POST   /account/{id}/channels/{cid}/key             换 key，仅创建者
+ *   POST   /account/{id}/channels/{cid}/key             换 key，仅创建者（…/key 后面多一段一律 404）
+ *   GET    /account/{id}/channels/{cid}/key-status      30 天内换下来的地址，仅创建者（见 routes/keyrestore.ts）
+ *   POST   /account/{id}/channels/{cid}/key-restore     撤销更换、恢复旧地址，仅创建者
+ *   DELETE /account/{id}/channels/{cid}/key-grace       「旧地址再用 7 天」提前结束，仅创建者
  *   POST   /account/{id}/channels/{cid}/e2e             换端到端加密密钥（版本号加一，群组附上给成员的包裹），仅创建者
  *   POST   /account/{id}/channels/{cid}/invites         生成邀请码，仅创建者
  *   GET    /account/{id}/channels/{cid}/invites         还有效的邀请，仅创建者
@@ -682,8 +612,28 @@ async function routeAccount(
       return fail(405, "只支持 PATCH 或 DELETE");
     }
     if (sub === "key") {
+      // …/key 后面多一段一律 404。原先只看这一段，POST …/key/restore 也会被当成换地址 ——
+      // 新版 App 拿新接口试探服务端时，就把刚换出来的地址又换掉一次
+      if (subTarget !== undefined) return fail(404, "没有这个接口");
       if (method !== "POST") return fail(405, "只支持 POST");
       return handleRotateKey(request, env, id, target);
+    }
+    // 撤销更换、恢复旧地址（见 routes/keyrestore.ts）。路径刻意不在 …/key 下面：老服务端回 404，App 据此隐藏
+    if (sub === "key-status") {
+      if (subTarget !== undefined) return fail(404, "没有这个接口");
+      if (method !== "GET") return fail(405, "只支持 GET");
+      return handleKeyStatus(request, env, id, target);
+    }
+    if (sub === "key-restore") {
+      if (subTarget !== undefined) return fail(404, "没有这个接口");
+      if (method !== "POST") return fail(405, "只支持 POST");
+      return handleKeyRestore(request, env, id, target);
+    }
+    // 「旧地址再用 7 天」提前结束（见 routes/keyrestore.ts）。同样不在 …/key 下面：老服务端回 404
+    if (sub === "key-grace") {
+      if (subTarget !== undefined) return fail(404, "没有这个接口");
+      if (method !== "DELETE") return fail(405, "只支持 DELETE");
+      return handleEndKeyGrace(request, env, id, target);
     }
     if (sub === "e2e") {
       if (method !== "POST") return fail(405, "只支持 POST");
@@ -752,14 +702,17 @@ const app = {
     // 「上次检查 / 下次提醒」，下一轮只要比上一轮早到一毫秒就算没到点，5 分钟一次的事整整晚一轮。
     // 计划时刻正好落在 5 分钟整点上，没有这种抖动
     const now = event.scheduledTime || Date.now();
-    ctx.waitUntil(runCron(env, event.cron, now));
+    // 补发的提醒、到期撤回也推 Apple Watch：等这一轮自己登记的手表推送做完再算结束（见 wrist.ts wristWork）。
+    // 只等自己的 —— 大陆的 Node 进程里别的请求的手表推送不算，不然推送不断时这一轮永远做不完
+    const wrist = wristWork();
+    ctx.waitUntil(runCron({ ...env, WRIST_WORK: wrist.add }, event.cron, now).finally(() => wrist.settled()));
   },
 
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const plaintext = plaintextResponse(request, url, url.pathname.split("/").filter(Boolean)[0]);
     if (plaintext) return plaintext;
-    // 自己发出的代发、回调绕回来了（指向了 workers.dev 备用入口这类认不出的别名）：不当成推送处理
+    // 自己发出的代发、回调绕回来了（指向了 workers.dev 这类认不出的别名）：不当成推送处理
     if (isOwnOutbound(request)) return fail(403, "Pigeon 不接收自己发出的代发和回调请求：按钮和回调的地址不能指向 Pigeon");
 
     if (request.method === "OPTIONS") {
@@ -936,6 +889,26 @@ const app = {
             },
           });
         }
+        // 自建加密中继：relay/build.mjs 打成的一个文件，和它的 SHA-256（见 scripts/embed-tools.mjs）。
+        // 下载后先对校验和再跑；谁都可以从源码自己打一遍，逐字节一样
+        if (segments[1] === "pigeon-relay.mjs" && RELAY_SCRIPT) {
+          return new Response(RELAY_SCRIPT, {
+            headers: {
+              "content-type": "text/javascript; charset=utf-8",
+              "cache-control": "public, max-age=300",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
+        if (segments[1] === "pigeon-relay.mjs.sha256" && RELAY_SHA256) {
+          return new Response(`${RELAY_SHA256}  pigeon-relay.mjs\n`, {
+            headers: {
+              "content-type": "text/plain; charset=utf-8",
+              "cache-control": "public, max-age=300",
+              "x-content-type-options": "nosniff",
+            },
+          });
+        }
         return withCors(fail(404, "没有这个工具"));
 
       // 群组邀请落地页。不缓存：邀请会过期、群会被删、人数会变
@@ -970,6 +943,11 @@ const app = {
         return withCors(await routeAccount(request, env, segments));
 
       case "push":
+        // GET /push/batch/{编号}：后台排队推的那一批每个 key 的结果（见 batch.ts）。凭据同 /push：Bearer 或 ?device_key=
+        if (segments[1] === "batch" && request.method !== "POST") {
+          if (!segments[2] || segments.length > 3) return withCors(fail(404, "用法：GET /push/batch/{编号}，带上这一批里任意一个 key"));
+          return withCors(await handleBatchStatus(request, env, segments[2], bearerKey(request) ?? url.searchParams.get("device_key")));
+        }
         if (request.method !== "POST") return withCors(fail(405, "/push 只接受 POST"));
         return withCors(await handleJsonPush(request, env, ctx));
 
@@ -1017,6 +995,17 @@ export default {
   scheduled: app.scheduled,
 
   /**
+   * 批量推送的后台排队（wrangler.toml 的 [[queues.consumers]]，见 batch.ts handleBatchQueue）。
+   * 没开通队列的部署不会调到这里
+   */
+  async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {
+    routeOutboundForTests(env);
+    const wrist = wristWork();
+    await handleBatchQueue(batch, { ...env, WRIST_WORK: wrist.add }, ctx);
+    if (wrist.pending() > 0) ctx.waitUntil(wrist.settled());
+  },
+
+  /**
    * 顶层兜底：任何没接住的异常（KV 限流、存储抖动……）都回带 CORS 的 JSON 500。
    * 原先直接抛给运行时，App 和发送方拿到的是一张 1101 错误页 —— 解析不了，也看不出该不该重试。
    * 日志只记异常本身，不记路径：路径式推送的路径里就是推送 key。
@@ -1030,7 +1019,11 @@ export default {
       const publicRead = !request.headers.has("authorization") && ["GET", "HEAD", "OPTIONS"].includes(request.method) && ["/", "/healthz", "/ping", "/info", "/privacy", "/terms", "/support", "/service-capabilities", "/.well-known/apple-app-site-association", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png", "/connect"].includes(pathname);
       if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: "started" }, context);
       const special = env.SECURITY ? await env.SECURITY.handleRequest(request, context) : null;
-      const response = special ?? await app.fetch(request, env, ctx);
+      // 这个请求自己的 Apple Watch 推送（作后备的要等 20 秒，见 wrist.ts wristWork）：回应之后接着做完，只等自己的。
+      // 大陆的 Node 运行时没有 ctx，后台照样跑完
+      const wrist = wristWork();
+      const response = special ?? await app.fetch(request, { ...env, WRIST_WORK: wrist.add }, ctx);
+      if (wrist.pending() > 0 && typeof ctx?.waitUntil === "function") ctx.waitUntil(wrist.settled());
       if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: response.status < 400 ? "completed" : "denied", accountId: context?.actorId, status: response.status, durationMs: context ? Date.now() - context.startedAt : undefined }, context);
       return response;
     } catch (err) {

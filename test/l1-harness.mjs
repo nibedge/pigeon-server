@@ -16,7 +16,7 @@ const OUT = join(ROOT, ".test-build/l1");
 
 await build({
   // 测试要单独 import 的模块也各打一份（load("docs") 这样取）
-  entryPoints: ["src/index.ts", "src/compat/robot.ts", "src/compat/generic.ts", "src/compat/params.ts", "src/compat/text.ts", "src/docs.ts"]
+  entryPoints: ["src/index.ts", "src/compat/robot.ts", "src/compat/generic.ts", "src/compat/params.ts", "src/compat/text.ts", "src/docs.ts", "src/mcptools.ts"]
     .map((p) => join(ROOT, p))
     .filter((p) => existsSync(p)),
   bundle: true,
@@ -40,7 +40,9 @@ export function memoryKV() {
     async get(key, type) {
       const raw = store.get(key);
       if (raw === undefined) return null;
-      return type === "json" ? JSON.parse(raw) : raw;
+      // 第二个参数可以是 "json"，也可以是 { type: "json", cacheTtl }（和 Workers KV 一样）
+      const t = typeof type === "object" && type ? type.type : type;
+      return t === "json" ? JSON.parse(raw) : raw;
     },
     async put(key, value, options = {}) {
       store.set(key, value);

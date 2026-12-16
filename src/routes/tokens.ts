@@ -1,3 +1,4 @@
+import { publicOrigin } from "../entrances";
 import { suspensionRejection } from "../policy";
 import { allowKeyMiss } from "../push";
 import { RATE_WINDOW_SECONDS } from "../ratelimit";
@@ -58,7 +59,8 @@ export async function handleTokens(
     if (typeof input === "string") return fail(400, input);
     const made = await createToken(env, channel, input);
     if (typeof made === "string") return fail(400, made);
-    const origin = new URL(request.url).origin;
+    // 明文只给这一次、会被抄进各种工具一直用下去：从备用入口进来的也写主域名（见 entrances.ts publicOrigin）
+    const origin = publicOrigin(new URL(request.url));
     return ok({
       token: tokenView(made.token, null),
       // 令牌明文只有这一次：服务端只存它的摘要，之后谁也拿不出来。丢了就删掉重建

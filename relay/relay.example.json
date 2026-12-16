@@ -1,0 +1,14 @@
+{
+  "listen": 8080,
+  "server": "https://nfo.im",
+  "language": "zh-Hans",
+  "queue": { "max_messages": 200, "max_hours": 24 },
+  "channels": [
+    {
+      "name": "家里 NAS",
+      "key": "nas-relay-01",
+      "token": "st_（App 里新建的发送令牌，43 个字符）",
+      "e2e_key": "（通道加密密钥，43 个字符）"
+    }
+  ]
+}

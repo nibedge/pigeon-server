@@ -6,6 +6,7 @@
  * 时刻都拨到固定的一刻：2026-09-27（周日）18:00 UTC = 北京时间周一 02:00。
  */
 import { generateKeyPairSync } from "node:crypto";
+import { locKeysOf, locProblems } from "./serverloc.mjs";
 import {
   checkWatchNow,
   createWatch,
@@ -332,10 +333,16 @@ globalThis.fetch = async (url, init) => {
   }
   if (!href.includes("push.apple.com")) throw new Error(`不该去抓这个网址：${href}`);
   sent.push({ headers: init.headers, payload: JSON.parse(init.body) });
+  // 每一条推出去的都核对本地化的键（见 serverloc.mjs），整个文件跑完再一起看
+  locSeen.problems.push(...locProblems(sent.at(-1).payload));
+  for (const key of locKeysOf(sent.at(-1).payload)) locSeen.keys.add(key);
   return new Response("", { status: 200 });
 };
+const locSeen = { keys: new Set(), problems: [] };
 const titleOf = (s) => s?.payload?.aps?.alert?.title ?? "";
 const bodyOf = (s) => s?.payload?.aps?.alert?.body ?? "";
+/** 正文的键和参数 */
+const bodyLoc = (s) => [s?.payload?.aps?.alert?.["loc-key"], ...(s?.payload?.aps?.alert?.["loc-args"] ?? [])];
 
 function makeEnv() {
   const kv = memoryKV();
@@ -431,6 +438,9 @@ console.log("\n★ 维护窗口：窗口里掉线不推，结束时还没好才�
   round = await runScheduled(env, T0 + 60 * MIN);
   check("★ 窗口结束还挂着：补推「掉线了」，写明窗口内就已掉线", round.alerted === 1 && titleOf(sent[0]).includes("掉线了") && bodyOf(sent[0]).includes("维护窗口内掉线"), bodyOf(sent[0]));
   check("告警带 watch_id（网址监控就是监控 id）", sent[0].payload.watch_id === w.id);
+  check("★ 补推的正文带键：「窗口内掉线」写进键里，「网址\\nHTTP 500」整段当参数",
+    JSON.stringify(bodyLoc(sent[0])) === JSON.stringify(["%@\n（维护窗口内掉线，到现在还没恢复）", "https://m.test/\nHTTP 500"]) &&
+    sent[0].payload.aps.alert["title-loc-key"] === "🔴 %@ 掉线了", JSON.stringify(bodyLoc(sent[0])));
   state = await getWatch(env, w.id);
   check("补推之后压着的了结", state.quiet === undefined && state.lastStatus === "down");
   sites.set("https://m.test/", { status: 200 });
@@ -534,6 +544,10 @@ console.log("\n★ 心跳暂停：不判失联；恢复后给一整个间隔");
   check("恢复时还压着失败：下一轮马上补判", state.quiet?.until === T0 + 7 * HOUR);
   const round = await runScheduled(env, T0 + 7 * HOUR + 5 * MIN);
   check("★ 恢复后还是失败的：补推「仍未恢复」，写明暂停期间退出码 3", round.alerted === 1 && titleOf(sent[0]).includes("仍未恢复") && bodyOf(sent[0]).includes("暂停期间退出码 3"), bodyOf(sent[0]));
+  check("★ 补推的键：「暂停期间」「退出码」「还没恢复」都在键里，退出码和两段时长当参数",
+    JSON.stringify(bodyLoc(sent[0])) === JSON.stringify(["暂停期间退出码 %@，到现在还没恢复。上次上报在 %@前，预期每 %@一次。", "3", "1 小时 5 分钟", "1 小时"]) &&
+    JSON.stringify(sent[0].payload.loc_dur) === "[null,3900,3600]" && sent[0].payload.aps.alert["title-loc-key"] === "🔴「%@」仍未恢复",
+    JSON.stringify([bodyLoc(sent[0]), sent[0].payload.loc_dur]));
   check("补推之后不再重复", (await runScheduled(env, T0 + 8 * HOUR)).alerted === 0 && (await getWatch(env, hb.id)).quiet === undefined);
 }
 
@@ -550,6 +564,9 @@ console.log("\n★ 心跳失联：开始了却一直没报到的，说一句这�
     titleOf(sent[0]).includes("没有按时上报") && bodyOf(sent[0]) === "上次上报在 2 小时 7 分钟前，预期每 1 小时一次。这一轮已经跑了 1 小时 7 分钟，还没结束。",
     bodyOf(sent[0]),
   );
+  check("★ 两段时长都另记秒数：上次上报、约定间隔、这一轮跑了多久",
+    bodyLoc(sent[0])[0] === "上次上报在 %@前，预期每 %@一次。这一轮已经跑了 %@，还没结束。" && JSON.stringify(sent[0].payload.loc_dur) === "[7620,3600,4020]",
+    JSON.stringify([bodyLoc(sent[0]), sent[0].payload.loc_dur]));
   const quiet = await heartbeat(env);
   sent.length = 0;
   await recordHeartbeat(env, quiet.id, { failed: false }, T0);
@@ -569,6 +586,7 @@ console.log("\n★ 心跳维护窗口：窗口里失联不推，结束时还没�
   check("★ 窗口里过了点：不推，记成 down，排到窗口结束再看", round.quieted === 1 && sent.length === 0 && state.lastStatus === "down" && nextDueAt(state) === T0 + 60 * MIN - 1);
   round = await runScheduled(env, T0 + 60 * MIN);
   check("★ 窗口结束还没来：补推「仍未恢复」，写明窗口内没有按时上报", round.alerted === 1 && bodyOf(sent[0]).includes("维护窗口内没有按时上报"), bodyOf(sent[0]));
+  check("补推的键：「维护窗口内没有按时上报」整句在键里", bodyLoc(sent[0])[0] === "维护窗口内没有按时上报，到现在还没恢复。上次上报在 %@前，预期每 %@一次。", JSON.stringify(bodyLoc(sent[0])));
   await recordHeartbeat(env, hb.id, { failed: false }, T0 + 70 * MIN);
   check("之后回来报到：照常推「恢复上报」", titleOf(sent[1]).includes("恢复上报") && sent[1].payload.aps["interruption-level"] === "active");
 }
@@ -619,13 +637,42 @@ console.log("\n★ 心跳：/start 计时，退出码");
   r = await recordHeartbeat(env, hb.id, { failed: true, code: 2 }, T0 + 5 * MIN + 95_000);
   const fail = sent.at(-1);
   check("★ 退出码非 0：推「报告失败」，正文写退出码和用时", titleOf(fail).includes("报告失败") && bodyOf(fail) === "退出码 2\n这次用时 1 分 35 秒。", bodyOf(fail));
+  check("★ 键：退出码、用时当参数，用时另记秒数（95）",
+    JSON.stringify(bodyLoc(fail)) === JSON.stringify(["退出码 %@\n这次用时 %@。", "2", "1 分 35 秒"]) && JSON.stringify(fail.payload.loc_dur) === "[null,95]",
+    JSON.stringify([bodyLoc(fail), fail.payload.loc_dur]));
   check("历史里这次变化写「退出码 2」（不存任务附的说明）", (await getWatch(env, hb.id)).history.changes.at(-1).detail === "退出码 2");
   await recordHeartbeat(env, hb.id, { failed: true, code: 1, message: "磁盘满了" }, T0 + 20 * MIN);
   check("退出码带说明：「退出码 1：磁盘满了」", bodyOf(sent.at(-1)) === "退出码 1：磁盘满了");
+  check("任务附的说明原样当参数", JSON.stringify(bodyLoc(sent.at(-1))) === JSON.stringify(["退出码 %@：%@", "1", "磁盘满了"]), JSON.stringify(bodyLoc(sent.at(-1))));
   check("开始没对上报到（记下的开始早于上一次报到）：不算用时", runDuration({ startedAt: T0, lastPingAt: T0 + 1 }, T0 + 5) === undefined);
   check("★ 开始了一周都没报到：视图不再一直写着「正在跑」", !("running_since" in (await watchDetails({ ...w, startedAt: T0 + 30 * MIN }, T0 + 8 * 24 * HOUR))) && (await watchDetails({ ...w, startedAt: T0 + 30 * MIN }, T0 + 40 * MIN)).running_since === T0 + 30 * MIN);
   check("开始了一周以上才报到：不算", runDuration({ startedAt: T0 }, T0 + 8 * 24 * HOUR) === undefined);
   check("用时的说法", formatDuration(400) === "不到 1 秒" && formatDuration(42_000) === "42 秒" && formatDuration(95_000) === "1 分 35 秒" && formatDuration(120_000) === "2 分钟" && formatDuration(3 * HOUR) === "3 小时");
+}
+
+console.log("\n★ 心跳：不到 1 秒的用时是另一句话（「不到 1 秒」要翻译，不当时长参数）");
+{
+  const { env } = makeEnv();
+  sent.length = 0;
+  const hb = await heartbeat(env);
+  await recordHeartbeat(env, hb.id, { failed: false }, T0);
+  await recordHeartbeatStart(env, hb.id, T0 + 10 * MIN);
+  await recordHeartbeat(env, hb.id, { failed: true, code: 127 }, T0 + 10 * MIN + 300);
+  const fail = sent.at(-1);
+  check("★ 立刻失败（300 毫秒）：正文「这次用时不到 1 秒。」，整句写在键里，不带 loc_dur（别的语言不会写成「0 秒」）",
+    bodyOf(fail) === "退出码 127\n这次用时不到 1 秒。" && JSON.stringify(bodyLoc(fail)) === JSON.stringify(["退出码 %@\n这次用时不到 1 秒。", "127"]) &&
+    fail.payload.loc_dur === undefined, JSON.stringify([bodyLoc(fail), fail.payload.loc_dur]));
+  await recordHeartbeatStart(env, hb.id, T0 + 20 * MIN);
+  await recordHeartbeat(env, hb.id, { failed: false }, T0 + 20 * MIN + 200);
+  const back = sent.at(-1);
+  check("恢复也一样：「又收到正常上报了。这次用时不到 1 秒。」", titleOf(back).includes("恢复上报") && bodyOf(back) === "又收到正常上报了。这次用时不到 1 秒。" &&
+    bodyLoc(back)[0] === "又收到正常上报了。这次用时不到 1 秒。" && back.payload.loc_dur === undefined, JSON.stringify([bodyLoc(back), back.payload.loc_dur]));
+  await recordHeartbeatStart(env, hb.id, T0 + 90 * MIN);
+  await runScheduled(env, T0 + 90 * MIN + 300);
+  const late = sent.at(-1);
+  check("失联时这一轮刚开始不到 1 秒：不说「这一轮已经跑了」，只说上次上报在什么时候",
+    titleOf(late).includes("没有按时上报") && bodyOf(late) === "上次上报在 1 小时 10 分钟前，预期每 1 小时一次。" && bodyLoc(late)[0] === "上次上报在 %@前，预期每 %@一次。",
+    JSON.stringify([bodyOf(late), bodyLoc(late)]));
 }
 {
   const { env } = makeEnv();
@@ -636,6 +683,7 @@ console.log("\n★ 心跳：/start 计时，退出码");
   const hb = await heartbeat(env);
   await recordHeartbeat(env, hb.id, { failed: true, code: 4, message: "机密" }, T0);
   check("只收加密的通道：退出码照写，附的说明不转发", bodyOf(sent.at(-1)) === "退出码 4：说明未转发（通道只收加密）" && !JSON.stringify(sent.at(-1).payload).includes("机密"));
+  check("「说明未转发」写进键里（要翻译）", JSON.stringify(bodyLoc(sent.at(-1))) === JSON.stringify(["退出码 %@：说明未转发（通道只收加密）", "4"]));
 }
 
 console.log("\n★ 立即检测：和 cron 同一份状态，同一次掉线只推一次");
@@ -674,6 +722,10 @@ console.log("\n★ 暂停时停掉排着的「直到有人处理」");
   await patch(env, hb.id, { paused_until: 0 }, Date.now());
   check("★ 暂停之后提醒撤掉", !kv.store.has(key));
 }
+
+console.log("\n★ 推出去的每一条：本地化的键在表上、填好参数和正文一字不差（见 serverloc.mjs）");
+check("核对过的键不止几个（掉线、仍未恢复、报告失败……）", locSeen.keys.size >= 8, [...locSeen.keys].join(" | "));
+check("★ 没有对不上的", locSeen.problems.length === 0, locSeen.problems.slice(0, 5).join("\n    "));
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);
 process.exit(failures === 0 ? 0 : 1);

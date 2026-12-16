@@ -31,6 +31,7 @@ const NOISE_EVENTS = new Set(["check_run", "check_suite", "workflow_job", "statu
 export const github: Adapter = {
   name: "github",
   label: "GitHub",
+  source: "GitHub",
 
   render(body, headers): PushParams | null {
     const event = headers.get("x-github-event") ?? "";

@@ -12,7 +12,10 @@ import {
   isQuietNow,
   parsePolicy,
   parseQuietHours,
+  plaintextNotes,
   plaintextRejection,
+  requestedBurst,
+  requestedBurstSwitch,
   suspensionRejection,
 } from "../.test-build/policy.mjs";
 
@@ -258,6 +261,10 @@ console.log("\n★ 只接受加密消息");
   for (const field of ["subtitle", "body", "markdown", "url", "tags", "copy"]) {
     check(`密文 + 明文 ${field} → 拒`, typeof plaintextRejection(strict, { ciphertext: "x", [field]: "v" }) === "string");
   }
+  // 明文的图片地址不拒（旧脚本一直这么发），但说一声；几张图（images）也一样
+  const notes = plaintextNotes(strict, { ciphertext: "x", image: "https://a/1.jpg", images: "https://a/2.jpg\nhttps://a/3.jpg" });
+  check("★ 密文 + 明文 image、images：各说一声", notes.length === 2 && notes.some((n) => n.includes("image 却是明文")) && notes.some((n) => n.includes("images 却是明文")), JSON.stringify(notes));
+  check("没开只收加密的通道不提", plaintextNotes({ id: "c2" }, { ciphertext: "x", images: "https://a/2.jpg" }).length === 0);
   check("密文 + 级别、id、分组、铃声这些投递要用的 → 放行", plaintextRejection(strict, { ciphertext: "x", iv: "y", level: "active", id: "m", group: "g", sound: "s", status: "firing" }) === null);
   const merged = { ciphertext: "x", iv: "y", title: "默认标题" };
   const own = { ciphertext: "x", iv: "y" };
@@ -305,6 +312,24 @@ console.log("\n★ 停用的通道");
 {
   check("没停用 → null", suspensionRejection({}) === null);
   check("停用了 → 给出理由", typeof suspensionRejection({ suspended: { at: 1 } }) === "string");
+}
+
+console.log("\n★ 高频通道开关：parsePolicy 只认 true，没写和写 false 由 requestedBurst 分开");
+{
+  check("严格的 true 才打开", parsePolicy({ burst: true }).burst === true);
+  check("字符串 \"true\"、1 不算", parsePolicy({ burst: "true" }).burst === undefined && parsePolicy({ burst: 1 }).burst === undefined);
+  check("false 解析后和没写一样（所以保留、关掉不能只看 parsePolicy）", parsePolicy({ burst: false }).burst === undefined && parsePolicy({}).burst === undefined);
+  check("★ 写了 true → true", requestedBurst({ burst: true }) === true);
+  check("★ 写了 false → false（关掉）", requestedBurst({ burst: false }) === false);
+  check("★ 没写 → undefined（留着原来的：1.1 (155) 整份交策略时从不带它）", requestedBurst({ quietHours: { start: "23:00", end: "08:00", timezone: "Asia/Shanghai" } }) === undefined);
+  check("策略是 null、{}、不是对象 → undefined", requestedBurst(null) === undefined && requestedBurst({}) === undefined && requestedBurst("burst") === undefined && requestedBurst([true]) === undefined);
+  check("不是布尔的值当没写：既不悄悄打开，也不悄悄关掉", requestedBurst({ burst: "false" }) === undefined && requestedBurst({ burst: null }) === undefined && requestedBurst({ burst: 0 }) === undefined);
+  // 整个请求体：顶层的 burst（App 只拨开关时这么交）或 policy.burst，顶层优先
+  check("★ 顶层 burst: true / false", requestedBurstSwitch({ burst: true }) === true && requestedBurstSwitch({ burst: false }) === false);
+  check("★ 只有 policy.burst", requestedBurstSwitch({ policy: { burst: false } }) === false && requestedBurstSwitch({ policy: { burst: true } }) === true);
+  check("两处都写：以顶层为准", requestedBurstSwitch({ burst: false, policy: { burst: true } }) === false);
+  check("★ 两处都没写（1.1 (155) 的请求）→ undefined", requestedBurstSwitch({ name: "x", policy: { dedupeWindow: 60 } }) === undefined && requestedBurstSwitch({}) === undefined);
+  check("顶层不是布尔：看 policy 里的", requestedBurstSwitch({ burst: "true", policy: { burst: false } }) === false && requestedBurstSwitch({ burst: 1 }) === undefined);
 }
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);

@@ -1,5 +1,6 @@
 import { docsPage, docsRedirect } from "./docs";
 import { docsPageEn } from "./docs.en";
+import { siteHost } from "./entrances";
 import { escapeHtml } from "./invite";
 import { landingPage } from "./landing";
 import { landingPageEn } from "./landing.en";
@@ -97,7 +98,8 @@ export function publicPageResponse(request: Request, url: URL, path: PublicPage)
     .replace('<div class="wrap">', `<div class="wrap">\n${nav}`);
   // Explicit Chinese pages get stable canonical URLs too. The bare URL remains the negotiated entry.
   if (explicit === "zh") {
-    const base = `https://${escapeHtml(url.host)}${path}`;
+    // 和 pageMeta 写进去的同一个主机名（备用入口上的页面指回主域名，见 entrances.ts siteHost）
+    const base = `https://${escapeHtml(siteHost(url.host))}${path}`;
     body = body.replace(`<link rel="canonical" href="${base}">`, `<link rel="canonical" href="${base}?lang=zh">`)
       .replace(`<meta property="og:url" content="${base}">`, `<meta property="og:url" content="${base}?lang=zh">`);
   }

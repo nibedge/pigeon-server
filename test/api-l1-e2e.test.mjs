@@ -508,8 +508,10 @@ try {
     r = await mcp({ jsonrpc: "2.0", method: "notifications/initialized" }, { "mcp-protocol-version": "2025-06-18" });
     check("notifications/initialized → 202 空响应", r.status === 202 && r.text === "", `${r.status} ${r.text}`);
     r = await mcp({ jsonrpc: "2.0", id: 2, method: "tools/list" }, { "mcp-protocol-version": "2025-06-18" });
-    const tool = r.json?.result?.tools?.[0];
-    check("★ tools/list：一个 notify，参数表和推送接口一致", r.json?.result?.tools?.length === 1 && tool?.name === "notify" && ["title", "body", "level", "url", "id", "status", "repeat"].every((k) => tool.inputSchema?.properties?.[k]), r.text.slice(0, 300));
+    const listed = r.json?.result?.tools ?? [];
+    const tool = listed.find((t) => t?.name === "notify");
+    check("★ tools/list：notify、ask、check、retract、resolve 五个，notify 的参数表和推送接口一致",
+      JSON.stringify(listed.map((t) => t?.name).sort()) === JSON.stringify(["ask", "check", "notify", "resolve", "retract"]) && ["title", "body", "level", "url", "id", "status", "repeat"].every((k) => tool?.inputSchema?.properties?.[k]), r.text.slice(0, 300));
     take();
     r = await mcp(
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "notify", arguments: { title: "重构跑完了：214 个测试全过", body: "改了 **12** 个文件，等你看一眼 PR", url: "https://git.example.com/pr/231", id: "agent-task-7", level: "timeSensitive" } } },
@@ -539,7 +541,7 @@ try {
     let r = await call(1, "server/discover");
     check("★ server/discover：支持的版本、能力、可缓存", r.status === 200 && r.json?.result?.supportedVersions?.includes("2026-07-28") && r.json.result.supportedVersions.includes("2025-06-18") && r.json.result.resultType === "complete" && r.json.result._meta?.["io.modelcontextprotocol/serverInfo"]?.name === "pigeon", r.text);
     r = await call(2, "tools/list");
-    check("tools/list：带 ttlMs、cacheScope", r.json?.result?.tools?.[0]?.name === "notify" && r.json.result.ttlMs > 0 && r.json.result.cacheScope === "public", r.text.slice(0, 200));
+    check("tools/list：带 ttlMs、cacheScope", r.json?.result?.tools?.some((t) => t?.name === "notify") && r.json.result.ttlMs > 0 && r.json.result.cacheScope === "public", r.text.slice(0, 200));
     take();
     r = await call(3, "tools/call", { name: "notify", arguments: { title: "长任务卡住了", body: "迁移脚本在第 3 步等你确认" } }, { "mcp-name": "notify" });
     const [p] = take().map(view);

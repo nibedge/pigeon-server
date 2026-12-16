@@ -13,6 +13,11 @@ import type { PushParams } from "../types";
 export interface Adapter {
   name: string;
   label: string;
+  /**
+   * 推出去的通知上写「来自：{source}」（payload 的 from）：这条是哪个服务发来的。用发送令牌推的以令牌名为准（见 push.ts withSource）。
+   * 没有（通用 JSON：说不清是谁发的）就不写
+   */
+  source?: string;
   /** 可以是异步的：算 id 要用 WebCrypto 的摘要 */
   render(body: unknown, headers: Headers): PushParams | null | Promise<PushParams | null>;
   /**

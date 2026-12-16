@@ -73,7 +73,7 @@ export function auditRoute(pathname: string): string {
   if (head === "identity") return ["sms", "verify"].includes(segments[1] ?? "") ? `/identity/${segments[1]}` : "/identity/:unknown";
   if (head === "account") {
     if (segments.length === 1) return "/account";
-    const operations = new Set(["channels", "devices", "prefs", "invites", "members", "messages", "report", "reports", "block", "unblock", "tokens", "watches", "ack", "encryption", "keys", "read-through", "live", "identity", "sms", "verify"]);
+    const operations = new Set(["channels", "devices", "prefs", "invites", "members", "messages", "report", "reports", "block", "unblock", "tokens", "watches", "ack", "encryption", "keys", "read-through", "live", "identity", "sms", "verify", "key", "key-status", "key-restore", "key-grace"]);
     return segments.slice(0, 7).map((s, i) => i === 0 ? "/account" : operations.has(s) ? s : ":id").join("/");
   }
   if (["push", "hook", "heartbeat", "action", "actions", "ack", "invite", "mcp", "robot", "alertmanager", "selftest"].includes(head)) return `/${head}/:resource`;

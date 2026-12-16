@@ -129,9 +129,33 @@ export interface ApnsHeaders {
   "apns-priority"?: string;
   "apns-expiration"?: string;
   "apns-id"?: string;
-  /** 缺省是 env.APNS_TOPIC。实时活动的推送要换成 {APNS_TOPIC}.push-type.liveactivity（见 live.ts） */
+  /**
+   * 缺省是 env.APNS_TOPIC。实时活动的推送要换成 {APNS_TOPIC}.push-type.liveactivity（见 live.ts），
+   * 推给手表 App 的换成 {APNS_TOPIC}.watchkitapp（见 wristTopic）。只认 TOPIC_SUFFIXES 里的几种
+   */
   "apns-topic"?: string;
 }
+
+/**
+ * 推送主题的白名单：主 App 的 bundle id（APNS_TOPIC）加上这几种后缀，写死在这里。
+ * 主题从不取自客户端：登记手表时 App 只交令牌和 platform，推给它用哪个主题由服务端按 platform 定。
+ * 别的 App 的令牌拿来登记，验令牌时 Apple 就回 DeviceTokenNotForTopic，登记不上
+ */
+export const WATCH_TOPIC_SUFFIX = ".watchkitapp";
+const TOPIC_SUFFIXES = ["", WATCH_TOPIC_SUFFIX, ".push-type.liveactivity"] as const;
+
+/** 手表 App（im.nfo.pigeon.watchkitapp）的推送主题 */
+export function wristTopic(env: Pick<Env, "APNS_TOPIC">): string {
+  return env.APNS_TOPIC + WATCH_TOPIC_SUFFIX;
+}
+
+/** 这个主题在不在白名单里 */
+export function topicAllowed(env: Pick<Env, "APNS_TOPIC">, topic: string): boolean {
+  return Boolean(env.APNS_TOPIC) && TOPIC_SUFFIXES.some((suffix) => topic === env.APNS_TOPIC + suffix);
+}
+
+/** 主题不在白名单里时的 reason（不走到 Apple） */
+export const TOPIC_REFUSED = "TopicNotAllowed";
 
 /** 这两种失败出在我们这边、没走到 Apple：reason 以它们开头，explainFailure 据此分辨 */
 const SIGNING_FAILED = "签发 APNs token 失败";
@@ -278,9 +302,14 @@ async function attempt(
   }
 
   const host = env.APNS_HOST || HOSTS[device.env];
+  const topic = headers["apns-topic"] || env.APNS_TOPIC;
+  // 换了主题的（实时活动、手表）只认白名单里的：只可能是代码写错了，发出去也只是白打一次 Apple
+  if (headers["apns-topic"] && !topicAllowed(env, topic)) {
+    return { jwt, result: { deviceToken, env: device.env, status: 400, reason: TOPIC_REFUSED } };
+  }
   const outbound: Record<string, string> = {
     authorization: `bearer ${jwt}`,
-    "apns-topic": headers["apns-topic"] || env.APNS_TOPIC,
+    "apns-topic": topic,
     "apns-push-type": headers["apns-push-type"] || "alert",
     "content-type": "application/json",
   };
@@ -353,6 +382,7 @@ const CONFIG_REASONS = new Set([
   "TopicDisallowed",
   "MissingTopic",
   "DeviceTokenNotForTopic",
+  TOPIC_REFUSED,
 ]);
 
 /**

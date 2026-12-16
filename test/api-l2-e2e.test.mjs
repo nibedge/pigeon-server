@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collapseOf } from "./collapse.mjs";
+import { locProblems } from "./serverloc.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -264,6 +265,8 @@ try {
   check("群里原地广播：两台设备都收到", bcast.length === 2 && Boolean(bOwner), String(bcast.length));
   const bp = bOwner?.payload ?? {};
   check("广播标题「李四 点了「回滚」· 200」", bp.aps?.alert?.title === "李四 点了「回滚」· 200", bp.aps?.alert?.title);
+  check("★ 标题带键：名字、按钮、状态码当参数，填好和标题一字不差（serverloc.mjs）", bp.aps?.alert?.["title-loc-key"] === "%@ 点了「%@」· %@" &&
+    JSON.stringify(bp.aps.alert["title-loc-args"]) === '["李四","回滚","200"]' && locProblems(bp).length === 0, JSON.stringify([bp.aps?.alert, locProblems(bp)]));
   check("广播带 action_by / action_label / action_status", bp.action_by === "李四" && bp.action_label === "回滚" && bp.action_status === "200", JSON.stringify(bp));
   check("成功的不带 action_ok", bp.action_ok === undefined);
   check("★ 广播带 isarchive=0：不认 action_by 的旧版 App 不会拿它替换历史里的原消息", bp.isarchive === "0", JSON.stringify(bp));
@@ -371,7 +374,11 @@ try {
   const notedG = await tap(O, { message_id: "ask-g", index: 0, actions: gp1.actions, act_sig: gp1.act_sig });
   check("王五点只回报的「收到」→ 200 {ok:true}，没有状态码", notedG.status === 200 && notedG.json?.data?.ok === true && notedG.json?.data?.status === undefined, JSON.stringify(notedG.json));
   const notedCast = apnsTo(M.token, (pl) => pl.id === "ask-g" && pl.action_by === "王五");
-  check("只回报的广播写「已记录」", notedCast[0]?.payload.aps?.alert?.title === "王五 点了「收到」· 已记录", notedCast[0]?.payload.aps?.alert?.title);
+  // 和 App 里「谁点过」那一行（MessageActionRecord.line）一样不加尾巴；标题就是键「%@ 点了「%@」」填好参数
+  const notedPayload = notedCast[0]?.payload ?? {};
+  check("只回报的广播：「王五 点了「收到」」，标题和键填好的一字不差", notedPayload.aps?.alert?.title === "王五 点了「收到」" &&
+    notedPayload.aps?.alert?.["title-loc-key"] === "%@ 点了「%@」" && locProblems(notedPayload).length === 0,
+    JSON.stringify([notedPayload.aps?.alert, locProblems(notedPayload)]));
   const onlyReply = await call("POST", `/${key}`, { body: { title: "只有回一句", id: "ask-g2", actions: [{ type: "reply", label: "回一句" }] } });
   const onlyG = apnsTo(M.token, (pl) => pl.id === "ask-g2")[0]?.payload;
   check(
@@ -479,6 +486,9 @@ try {
   check("不会一直等下去（约 5 秒就回）", slowMs >= 4500 && slowMs < 9000, `${slowMs}ms`);
   const slowCast = apnsTo(O.token, (pl) => pl.id === "get-1" && pl.action_label === "慢")[0]?.payload ?? {};
   check("超时的广播：没有状态码，action_ok=0，写「没送到」", slowCast.action_status === undefined && slowCast.action_ok === "0" && slowCast.aps?.alert?.title === "李四 点了「慢」· 没送到", JSON.stringify(slowCast));
+  check("★ 「没送到」写在键里（要翻译），填好和标题一字不差（serverloc.mjs）", slowCast.aps?.alert?.["title-loc-key"] === "%@ 点了「%@」· 没送到" && locProblems(slowCast).length === 0,
+    JSON.stringify([slowCast.aps?.alert, locProblems(slowCast)]));
+  check("跨主机跳转的广播：键对得上", locProblems(crossCast).length === 0, locProblems(crossCast).join(" | "));
 
   console.log("\n★ 重置回调密钥：之后用新的签，旧的对不上");
   const regen = await as(O)("POST", `/account/${O.id}/channels/${cid}/callback-secret`);

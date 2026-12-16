@@ -17,7 +17,7 @@
     "kv:create": "wrangler kv namespace create PIGEON_KV",
     "secret:p8": "wrangler secret put APNS_KEY_P8",
     "test:apns": "esbuild src/apns.ts --bundle --format=esm --outfile=.test-build/apns.mjs --log-level=error && node test/apns.test.mjs",
-    "test": "npm run -s embed && npm run test:apns && npm run test:db && npm run test:policy && npm run test:watch && npm run test:push && npm run test:missed && npm run test:groups && npm run test:web && npm run test:adapters && npm run test:tools && npm run test:api",
+    "test": "npm run -s embed && npm run test:apns && npm run test:db && npm run test:policy && npm run test:watch && npm run test:push && npm run test:missed && npm run test:groups && npm run test:web && npm run test:adapters && npm run test:tools && npm run test:relay && npm run test:api",
     "test:adapters": "esbuild src/adapters/index.ts --bundle --format=esm --outfile=.test-build/adapters.mjs --log-level=error && node test/adapters.test.mjs",
     "test:api": "./test/run-api.sh",
     "test:db": "esbuild src/db.ts --bundle --format=esm --outfile=.test-build/db.mjs --log-level=error && node test/db.test.mjs",
@@ -32,7 +32,9 @@
     "mod": "node scripts/moderation.mjs",
     "backup": "node scripts/backup-kv.mjs",
     "backup:schedule": "zsh scripts/schedule-backup.sh",
-    "test:tools": "node test/tools.test.mjs"
+    "test:tools": "node test/tools.test.mjs",
+    "test:relay": "npm run -s embed && esbuild src/index.ts --bundle --format=esm --outfile=.test-build/relay/server.mjs --log-level=error && node test/relay.test.mjs",
+    "relay:build": "node relay/build.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250109.0",

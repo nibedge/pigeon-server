@@ -14,6 +14,7 @@ import {
 import { allow } from "../ratelimit";
 import { fail, ok, tooMany } from "../respond";
 import type { Account, Device, Env } from "../types";
+import { recordWristReceipts, wristReceiptsOnly } from "../wrist";
 import { readJSON, requireAuth } from "./account";
 
 /**
@@ -30,6 +31,14 @@ import { readJSON, requireAuth } from "./account";
 /** 同一台设备一分钟最多来这么多次（RL_ACCOUNT 的上限），取和报各算各的。App 回到前台一次各一下，够用 */
 function limited(env: Env, account: Account, device: Device, kind: string): Promise<boolean> {
   return allow(env.RL_ACCOUNT, `missed:${kind}:${account.id}:${device.token.slice(0, 16)}`).then((ok) => !ok);
+}
+
+/**
+ * 替「手表作后备」报收到的：每台设备一分钟最多 60 次。借推送的限流绑定 RL_PUSH（每分钟 60，和一个通道每分钟照常提醒的条数一样；
+ * 键的前缀和推送、回执的都不重）。iPhone 的通知扩展赶上前一次还没回来的才合在一起报，两次之间至少隔一会儿（WristReceipts.swift）
+ */
+function wristLimited(env: Env, account: Account, device: Device): Promise<boolean> {
+  return allow(env.RL_PUSH, `wrcpt:${account.id}:${device.token.slice(0, 16)}`).then((ok) => !ok);
 }
 
 /** 按完整推送令牌或 ≥12 位前缀找本账号的设备，和移除设备同一个规矩 */
@@ -125,9 +134,13 @@ export async function handleReceived(request: Request, env: Env, accountId: stri
   const device = findDevice(auth, deviceToken);
   if (device === "none") return fail(404, NOT_HERE);
   if (device === "ambiguous") return fail(400, AMBIGUOUS);
-  if (await limited(env, auth, device, "ack")) return tooMany(TOO_OFTEN);
   const body = await readJSON(request);
+  // 只是替手表报收到的（iPhone 每收到一条报一次，见 wrist.ts wristReceiptsOnly）另算一份额度，不和离线补收挤
+  if (wristReceiptsOnly(auth, device.token, body) ? await wristLimited(env, auth, device) : await limited(env, auth, device, "ack")) return tooMany(TOO_OFTEN);
   if (!Array.isArray(body.messages)) return fail(400, `请求体要有 messages：[{ channel_id, id, sent_at }]，一次最多 ${MAX_RECEIPTS_PER_CALL} 条`);
-  const removed = await forgetReceived(env, auth.id, device.token, parseReceipts(body));
+  // 这台 iPhone 配着「手表作后备」的手表：记下它收到了，等着的那边就不推手表了（见 wrist.ts）
+  const forWrist = await recordWristReceipts(env, auth, device.token, body);
+  // 只是替手表报的（这台没开离线补收）：没有存着的可删，不白列一遍
+  const removed = forWrist > 0 && !device.missed ? 0 : await forgetReceived(env, auth.id, device.token, parseReceipts(body));
   return ok({ removed });
 }

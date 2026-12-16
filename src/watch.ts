@@ -26,10 +26,12 @@ import {
   type SweepRecord,
   type WatchCatalog,
 } from "./db";
-import { cancelRepeat, deliver, pushGate, deliveryCost, failedTransiently, repeatMinutes, runReminders, type DeliveryReport, type ReminderReport } from "./push";
+import { cancelRepeat, deliver, pushGate, pushLimits, deliveryCost, failedTransiently, repeatMinutes, runReminders, type DeliveryReport, type ReminderReport } from "./push";
+import type { PushTier } from "./ratelimit";
 import type { Account, Channel, Env, PushParams, Watch, WatchQuiet } from "./types";
 import { recordHistory } from "./watchhistory";
 import { gate, isPaused, parseMaintenance, quietEnd, quietNote } from "./watchquiet";
+import { bodyTextOf, joinText, lasting, said, serverMessage, textOf, type ServerText } from "./servertext";
 
 // 存储在 db.ts（键的布局见那里的「监控存储」一节）；这几个一直从这里导出，调用方不用改
 export { countWatches, createWatch, deleteWatch, getWatch, listWatches } from "./db";
@@ -297,6 +299,11 @@ export interface Probe {
   /** up：在线；down：掉线、出错。present / absent：关键词在不在；error：这次判断不了，保持上次的状态 */
   status: "up" | "down" | "present" | "absent" | "error";
   detail: string;
+  /**
+   * detail 里有要翻译的字时（「连不上」「5 秒内没有回应」「HTTP 403（可能被目标站拦截）」）：它的本地化键和参数，
+   * 告警正文带上它，App 按自己的语言显示（见 servertext.ts）。「HTTP 503」这类各种语言都一样的没有
+   */
+  text?: ServerText;
   /** 这次是等不到回应（超时）。连续超时才退避、暂停 —— 慢站点占着抓取位，连不上的不占 */
   timeout?: boolean;
   /** 从发出请求到收到响应头用了多少毫秒（建连、TLS 都算在内）。连不上、超时的没有 */
@@ -416,6 +423,11 @@ async function fetchSite(url: string, keyword: string | undefined, env: Env): Pr
   }
 }
 
+/** 掉线的几种说法（要翻译的，见 Probe.text）。%@ 依次是秒数、HTTP 状态码 */
+const TIMED_OUT = "%@ 秒内没有回应";
+const UNREACHABLE = "连不上";
+const BLOCKED = "HTTP %@（可能被目标站拦截）";
+
 async function probe(watch: SiteWatch, env: Env): Promise<Probe> {
   const keyword = watch.kind === "keyword" ? watch.keyword ?? "" : undefined;
   let got: Fetched;
@@ -423,9 +435,10 @@ async function probe(watch: SiteWatch, env: Env): Promise<Probe> {
     got = await fetchSite(watch.url, keyword, env);
   } catch (err) {
     const timeout = err instanceof FetchTimeout;
-    const detail = timeout ? `${FETCH_TIMEOUT_MS / 1000} 秒内没有回应` : "连不上";
+    const text = timeout ? said(TIMED_OUT, String(FETCH_TIMEOUT_MS / 1000)) : said(UNREACHABLE);
+    const detail = textOf(text);
     return watch.kind === "up"
-      ? { status: "down", detail, ...(timeout ? { timeout } : {}) }
+      ? { status: "down", detail, text, ...(timeout ? { timeout } : {}) }
       : { status: "error", detail: `${detail}，无法判定`, ...(timeout ? { timeout } : {}) };
   }
 
@@ -433,7 +446,9 @@ async function probe(watch: SiteWatch, env: Env): Promise<Probe> {
   const ms = got.ms;
   if (watch.kind === "up") {
     if (got.ok) return { status: "up", detail: http, ms };
-    return { status: "down", detail: got.blocked ? `${http}（可能被目标站拦截）` : http, ms };
+    if (!got.blocked) return { status: "down", detail: http, ms };
+    const text = said(BLOCKED, String(got.status));
+    return { status: "down", detail: textOf(text), text, ms };
   }
   // keyword：只有 2xx 的文本才下结论，其余一律「这次判断不了」，保持上次的状态
   if (got.blocked) return { status: "error", detail: `${http}（可能被目标站拦截）`, ms };
@@ -453,22 +468,25 @@ function messageFor(watch: SiteWatch, prev: string | undefined, next: string | u
   if (prev === next || next === undefined) return null;
 
   const id = `watch-${watch.id}`;
+  // 正文：网址一行、检查结果一行。结果里有要翻译的字（连不上、超时、被拦截）就带上键，「HTTP 503」这样的整段当参数
+  const body = probe.text ? joinText(said("%@\n", watch.url), probe.text) : said("%@", `${watch.url}\n${probe.detail}`);
   if (watch.kind === "up") {
     // 掉线已经连续确认过了（见 siteStep）。刚建就连不上也照样报 —— 连续两次都不行，多半是真的
     if (next === "down") {
-      return { title: `🔴 ${watch.name} 掉线了`, loc: { title: ["🔴 %@ 掉线了", watch.name] }, body: `${watch.url}\n${probe.detail}`, level: "timeSensitive", status: "firing", id, tags: "rotating_light", url: watch.url };
+      return { ...serverMessage(said("🔴 %@ 掉线了", watch.name), body), level: "timeSensitive", status: "firing", id, tags: "rotating_light", url: watch.url };
     }
     // 恢复。第一次就在线（prev 为 undefined）不提醒，避免刚建就响
     if (prev !== "down") return null;
-    return { title: `🟢 ${watch.name} 恢复了`, loc: { title: ["🟢 %@ 恢复了", watch.name] }, body: `${watch.url}\n${probe.detail}`, level: "active", status: "resolved", id, tags: "white_check_mark", url: watch.url };
+    return { ...serverMessage(said("🟢 %@ 恢复了", watch.name), body), level: "active", status: "resolved", id, tags: "white_check_mark", url: watch.url };
   }
 
   // keyword：只在满足「用户关心的方向」时提醒
   const wantPresent = watch.present !== false;
   if ((next === "present") !== wantPresent) return null;
   if (prev === undefined) return null; // 建的时候就已经是目标状态，不提醒
-  const verb = next === "present" ? "出现了" : "消失了";
-  return { title: `🔔 ${watch.name}`, body: `「${watch.keyword}」${verb}\n${watch.url}`, level: "timeSensitive", id: `${id}-${next}`, tags: "eyes", url: watch.url };
+  // 标题只有监控名，不用翻译；正文「「词」出现了」带键
+  const found = said(next === "present" ? "「%@」出现了\n%@" : "「%@」消失了\n%@", watch.keyword ?? "", watch.url);
+  return { title: `🔔 ${watch.name}`, ...serverMessage(null, found), level: "timeSensitive", id: `${id}-${next}`, tags: "eyes", url: watch.url };
 }
 
 /**
@@ -479,7 +497,9 @@ function settledSiteMessage(watch: SiteWatch, held: WatchQuiet, next: string | u
   const message = messageFor(watch, held.from || undefined, next, probe);
   if (!message || message.status === "resolved") return null;
   const note = next === "down" ? `${quietNote(held.why)}掉线，到现在还没恢复` : `${quietNote(held.why)}发生`;
-  return { ...message, body: `${message.body}\n（${note}）` };
+  // 「（维护窗口内掉线，到现在还没恢复）」接在原正文后面：原正文带着键的接进键里，没带的整段当参数
+  const settled = serverMessage(null, joinText(bodyTextOf(message), said(`\n（${note}）`)));
+  return { ...message, body: settled.body, loc: { ...message.loc, ...settled.loc } };
 }
 
 export interface SiteStep {
@@ -701,11 +721,61 @@ export interface HeartbeatReport {
  * 心跳失联时说明现状：上次上报在多久以前、约定多久一次。调过 /start、这一轮开始了却一直没报到的，
  * 再说一句它已经跑了多久 —— 「任务根本没跑」和「跑起来卡住了」查法完全不同，前者看 cron，后者看任务本身
  */
-function overdueText(watch: Watch, now: number): string {
-  const silent = formatMinutes((now - (watch.lastPingAt ?? now)) / 60_000);
+function overdueText(watch: Watch, now: number): ServerText {
+  const silent = (now - (watch.lastPingAt ?? now)) / 60_000;
+  const overdue: ServerText = {
+    key: "上次上报在 %@前，预期每 %@一次。",
+    args: [formatMinutes(silent), formatMinutes(watch.intervalMinutes)],
+    durations: [minutesSeconds(silent), minutesSeconds(watch.intervalMinutes)],
+  };
   const running = runDuration(watch, now);
-  const hung = running !== undefined ? `这一轮已经跑了 ${formatDuration(running)}，还没结束。` : "";
-  return `上次上报在 ${silent}前，预期每 ${formatMinutes(watch.intervalMinutes)}一次。${hung}`;
+  // 不到 1 秒前才开始的（巡检刚好碰上 /start）说明不了卡没卡住，不说。也免得「不到 1 秒」当时长参数：
+  // 别的语言按秒数写出来是「0 秒」
+  if (running === undefined || underOneSecond(running)) return overdue;
+  return joinText(overdue, lasting("这一轮已经跑了 %@，还没结束。", formatDuration(running), durationSeconds(running)));
+}
+
+/** formatDuration 写成「不到 1 秒」的那种 */
+function underOneSecond(ms: number): boolean {
+  return Math.round(ms / 1000) < 1;
+}
+
+/**
+ * 报告失败、恢复时接在后面的用时。不到 1 秒的是另一句话（「不到 1 秒」要翻译，写进键里）：
+ * 当时长参数的话，别的语言按秒数写出来是「0 秒」
+ */
+function tookText(runMs: number): ServerText {
+  return underOneSecond(runMs)
+    ? said("这次用时不到 1 秒。")
+    : lasting("这次用时 %@。", formatDuration(runMs), durationSeconds(runMs));
+}
+
+/** formatMinutes 写出来的那段有多少秒：同样截到整分钟，过了一天只到整小时（App 按秒数用别的语言重写，见 servertext.ts） */
+export function minutesSeconds(minutes: number): number {
+  const m = Math.max(0, Math.floor(minutes));
+  return m < 24 * 60 ? m * 60 : Math.floor(m / 60) * 3600;
+}
+
+/**
+ * formatDuration 写出来的那段有多少秒：十分钟以内到秒，再长的同 minutesSeconds。
+ * 「不到 1 秒」算出来是 0，但它不当时长参数推出去（见 tookText、overdueText）
+ */
+export function durationSeconds(ms: number): number {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return seconds < 10 * 60 ? seconds : minutesSeconds(seconds / 60);
+}
+
+/**
+ * 报告失败时说的是什么：退出码、任务附的说明（发送方自己写的，原样当参数）、只收加密的通道不转发说明时的那两句。
+ * 正文就是它，调过 /start 的再接一行用时
+ */
+function failureText(code: number | undefined, detail: string): ServerText {
+  if (code !== undefined) {
+    if (!detail) return said("退出码 %@", String(code));
+    return detail === E2E_NOTE ? said(`退出码 %@：${E2E_NOTE}`, String(code)) : said("退出码 %@：%@", String(code), detail);
+  }
+  if (!detail) return said("任务报告了失败，没有附带说明。");
+  return detail === E2E_FAIL_BODY ? said(E2E_FAIL_BODY) : said("%@", detail);
 }
 
 async function heartbeatMessage(
@@ -716,32 +786,35 @@ async function heartbeatMessage(
   extra: { code?: number; runMs?: number } = {},
 ): Promise<PushParams> {
   const id = await heartbeatMessageId(watch.id);
-  const took = extra.runMs !== undefined ? `这次用时 ${formatDuration(extra.runMs)}。` : "";
+  const took = extra.runMs !== undefined ? tookText(extra.runMs) : null;
   if (event === "down") {
     return {
-      title: `🔴「${watch.name}」没有按时上报`,
-      loc: { title: ["🔴「%@」没有按时上报", watch.name] },
-      body: overdueText(watch, now),
+      ...serverMessage(said("🔴「%@」没有按时上报", watch.name), overdueText(watch, now)),
       level: "timeSensitive", status: "firing", id, tags: "rotating_light",
     };
   }
   if (event === "failed") {
-    const what = extra.code !== undefined
-      ? detail ? `退出码 ${extra.code}：${detail}` : `退出码 ${extra.code}`
-      : detail || "任务报告了失败，没有附带说明。";
+    const what = failureText(extra.code, detail);
     return {
-      title: `🔴「${watch.name}」报告失败`,
-      loc: { title: ["🔴「%@」报告失败", watch.name] },
-      body: took ? `${what}\n${took}` : what,
+      ...serverMessage(said("🔴「%@」报告失败", watch.name), took ? joinText(what, said("\n"), took) : what),
       level: "timeSensitive", status: "firing", id, tags: "x",
     };
   }
+  const again = said("又收到正常上报了。");
   return {
-    title: `🟢「${watch.name}」恢复上报`,
-    loc: { title: ["🟢「%@」恢复上报", watch.name] },
-    body: `又收到正常上报了。${took}`,
+    ...serverMessage(said("🟢「%@」恢复上报", watch.name), took ? joinText(again, took) : again),
     level: "active", status: "resolved", id, tags: "white_check_mark",
   };
+}
+
+/**
+ * 补推时说的「出了什么事」：历史里记的那几种（见 recordHeartbeat 和 cron 记的 detail），各有自己的键。
+ * 认不出的（更早的版本记的）一律说「出了状况」
+ */
+function settledWhat(detail: string | undefined): ServerText {
+  if (detail === "没有按时上报" || detail === "报告失败") return said(detail);
+  const exit = /^退出码 (\d{1,3})$/.exec(detail ?? "");
+  return exit ? said("退出码 %@", exit[1] ?? "") : said("出了状况");
 }
 
 /**
@@ -751,11 +824,10 @@ async function heartbeatMessage(
 async function settledHeartbeatMessage(watch: Watch, held: WatchQuiet, now: number): Promise<PushParams | null> {
   if (watch.lastStatus !== "down" || held.from === "down") return null;
   const changes = watch.history?.changes ?? [];
-  const what = [...changes].reverse().find((c) => c.status === "down")?.detail ?? "出了状况";
+  const what = settledWhat([...changes].reverse().find((c) => c.status === "down")?.detail);
+  const body = joinText(said(quietNote(held.why)), what, said("，到现在还没恢复。"), overdueText(watch, now));
   return {
-    title: `🔴「${watch.name}」仍未恢复`,
-    loc: { title: ["🔴「%@」仍未恢复", watch.name] },
-    body: `${quietNote(held.why)}${what}，到现在还没恢复。${overdueText(watch, now)}`,
+    ...serverMessage(said("🔴「%@」仍未恢复", watch.name), body),
     level: "timeSensitive", status: "firing", id: await heartbeatMessageId(watch.id), tags: "rotating_light",
   };
 }
@@ -811,13 +883,13 @@ function heartbeatHistory(
 
 /**
  * 报到的结果。missing：没有这个心跳（或者刚删掉）；suspended：推给的通道被停用了；
- * throttled：这次该推的告警撞上了通道的推送额度，没推、也没记（channel 给回应里的说明用）。
+ * throttled：这次该推的告警撞上了通道的推送额度，没推、也没记（channel、limits 给回应里的说明和 RateLimit 头用）。
  * runMs 是这次运行的用时（/start 记过开始才有）
  */
 export type HeartbeatOutcome =
   | { ok: true; watch: Watch; runMs?: number }
   | { ok: false; reason: "missing" | "suspended" }
-  | { ok: false; reason: "throttled"; channel: Pick<Channel, "name"> };
+  | { ok: false; reason: "throttled"; channel: Pick<Channel, "name">; limits: PushTier };
 
 const MISSING: HeartbeatOutcome = { ok: false, reason: "missing" };
 
@@ -893,7 +965,7 @@ export async function recordHeartbeat(
   // 告警还没发出去，状态不能先走到 down；任务收到 429，下次报到再试
   // 超过软上限的照推、静默送达（见 push.ts pushGate）；超过硬上限才算撞上额度
   const allowance = await pushGate(env, channel, recipients);
-  if (allowance === "hard") return { ok: false, reason: "throttled", channel };
+  if (allowance === "hard") return { ok: false, reason: "throttled", channel, limits: pushLimits(env, channel) };
 
   const note = report.message && channel.policy?.e2eOnly ? (report.code !== undefined ? E2E_NOTE : E2E_FAIL_BODY) : report.message;
   const own = await heartbeatMessage(watch, step.event ?? "failed", now, note, { code: report.code, runMs });

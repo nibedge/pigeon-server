@@ -54,8 +54,15 @@ function receiptKey(channelId: string, messageId: string): string {
   return `${RECEIPT}${channelId}:${messageId}`;
 }
 
-export async function getReceipt(env: Env, channelId: string, messageId: string): Promise<ReceiptRecord | null> {
-  return env.PIGEON_KV.get<ReceiptRecord>(receiptKey(channelId, messageId), "json");
+/**
+ * 读回执。cacheTtl：这次读到的结果（连同「查不到」）在本机房边缘缓存多少秒，不给按 KV 的默认（60 秒）。
+ * MCP 的 ask 等回答时给短一点（见 mcptools.ts freshReceipt）：别的机房点的按钮早一点读得到
+ */
+export async function getReceipt(env: Env, channelId: string, messageId: string, cacheTtl?: number): Promise<ReceiptRecord | null> {
+  const key = receiptKey(channelId, messageId);
+  return cacheTtl === undefined
+    ? env.PIGEON_KV.get<ReceiptRecord>(key, "json")
+    : env.PIGEON_KV.get<ReceiptRecord>(key, { type: "json", cacheTtl });
 }
 
 async function putReceipt(env: Env, channelId: string, messageId: string, record: ReceiptRecord): Promise<void> {
@@ -189,7 +196,7 @@ export const OUTBOUND_USER_AGENT = "Pigeon-Callback/1";
 
 /**
  * 这个请求是不是信鸽自己发出的代发、回调绕回来了：按钮和回调的地址不许指回信鸽（见 actions.ts urlProblem），
- * 可那边只认得出已知的域名 —— workers.dev 备用入口的全名、自建实例的其它别名它不知道。这里在入口兜底：
+ * 可那边只认得出已知的域名 —— workers.dev 别名的全名、自建实例的其它别名它不知道。这里在入口兜底：
  * 按钮的请求头改不了 User-Agent 和 X-Pigeon-*（见 actions.ts 的保留请求头），带着它们来的只可能是自己
  */
 export function isOwnOutbound(request: Request): boolean {

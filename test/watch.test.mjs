@@ -7,6 +7,7 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { collapseOf } from "./collapse.mjs";
+import { locKeysOf, locProblems } from "./serverloc.mjs";
 import {
   alertParams,
   alertSettled,
@@ -248,6 +249,8 @@ const { privateKey } = generateKeyPairSync("ec", {
 
 /** 截下来的 APNs 请求 */
 const sent = [];
+/** 推出去的本地化键和核对出的问题（sent 每段会清空，这里一直攒着） */
+const locSeen = { keys: new Set(), problems: [] };
 /** 放进这里的 token，APNs 回 410（用户删了 App） */
 const unregistered = new Set();
 /** APNs 整体出问题时回的状态码（503、429……）；null 表示正常 */
@@ -299,6 +302,10 @@ globalThis.fetch = async (url, init) => {
   }
   if (!href.includes("push.apple.com")) throw new Error(`不该去抓这个网址：${href}`);
   sent.push({ url: href, headers: init.headers, payload: JSON.parse(init.body) });
+  // 每一条推出去的都核对本地化的键（见 serverloc.mjs），整个文件跑完再一起看
+  const pushed = sent.at(-1).payload;
+  locSeen.problems.push(...locProblems(pushed));
+  for (const key of locKeysOf(pushed)) locSeen.keys.add(key);
   if (apns.down) return new Response(JSON.stringify({ reason: "ServiceUnavailable" }), { status: apns.down });
   const token = href.split("/").pop();
   if (unregistered.has(token)) return new Response(JSON.stringify({ reason: "Unregistered" }), { status: 410 });
@@ -360,14 +367,25 @@ console.log("\n★ 心跳：cron 与报到（内存 KV + 假 APNs）");
   check("collapse-id 也一样：恢复原地替换失联那条", sent[1]?.headers["apns-collapse-id"] === sent[0]?.headers["apns-collapse-id"] && sent[1]?.headers["apns-collapse-id"] === collapseOf(back.channel_id, back.id));
   check("★ 消息 id 里看不出监控 id（后者就是报到地址，成员不该拿到）", !back.id.includes(hb.id));
 
+  const al = (p) => p.aps.alert;
+  check("★ 失联：标题、正文都带键，名字和时长当参数（App 按自己的语言显示）",
+    al(down)["title-loc-key"] === "🔴「%@」没有按时上报" && JSON.stringify(al(down)["title-loc-args"]) === '["夜间备份"]' &&
+    al(down)["loc-key"] === "上次上报在 %@前，预期每 %@一次。" && JSON.stringify(al(down)["loc-args"]) === '["1 小时 10 分钟","1 小时"]', JSON.stringify(al(down)));
+  check("★ 时长另记秒数（loc_dur），新版 App 按所选语言重写", JSON.stringify(down.loc_dur) === "[4200,3600]", JSON.stringify(down.loc_dur));
+  check("恢复：「又收到正常上报了。」带键，没有时长不带 loc_dur",
+    al(back)["title-loc-key"] === "🟢「%@」恢复上报" && al(back)["loc-key"] === "又收到正常上报了。" && al(back).body === "又收到正常上报了。" && back.loc_dur === undefined, JSON.stringify(back));
+
   w = await recordHeartbeat(env, hb.id, { failed: true, message: "磁盘满了，备份中止" }, t0 + 202 * MIN);
   const failed = sent[2]?.payload ?? { aps: { alert: {} } };
+  check("★ 任务自己附的说明：整段就是一个参数，不带正文的键（没有要翻译的字），标题照样带",
+    al(failed)["loc-key"] === undefined && al(failed)["title-loc-key"] === "🔴「%@」报告失败", JSON.stringify(al(failed)));
   check("★ 报告失败 → 立刻推，正文是任务附的说明", sent.length === 3 && failed.aps.alert.body === "磁盘满了，备份中止");
   check("失败的标题、级别、状态", failed.aps.alert.title?.includes("「夜间备份」报告失败") && failed.aps["interruption-level"] === "time-sensitive" && failed.status === "firing");
   check("失败也用同一个消息 id", failed.id === down.id);
   check("失败之后状态是 down", outcome(w) === "down");
   await recordHeartbeat(env, hb.id, { failed: true }, t0 + 203 * MIN);
   check("没附说明也有一句默认的", sent[3]?.payload.aps.alert.body.includes("没有附带说明"));
+  check("默认那句带键", sent[3]?.payload.aps.alert["loc-key"] === "任务报告了失败，没有附带说明。" && sent[3]?.payload.aps.alert["loc-args"] === undefined);
   await recordHeartbeat(env, hb.id, { failed: false }, t0 + 204 * MIN);
   check("★ 失败之后的第一次正常报到 → 推恢复", sent.length === 5 && sent[4]?.payload.status === "resolved");
 
@@ -1273,6 +1291,10 @@ console.log("\n★ 每轮巡检探一次 APNs；推不出去运营者知道");
   apns.down = null;
   check("从来没通过：不写这个字段", !("apnsOkAt" in JSON.parse(fresh.kv.store.get("sweep:watches"))));
 }
+
+console.log("\n★ 推出去的每一条：本地化的键在表上、填好参数和正文一字不差（见 serverloc.mjs）");
+check("核对过的键不止几个（掉线、恢复、出现了、暂停检查……）", locSeen.keys.size >= 8, [...locSeen.keys].join(" | "));
+check("★ 没有对不上的", locSeen.problems.length === 0, locSeen.problems.slice(0, 5).join("\n    "));
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);
 process.exit(failures === 0 ? 0 : 1);

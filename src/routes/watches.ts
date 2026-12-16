@@ -11,6 +11,7 @@ import {
   writeWatchState,
   type StoredWatchState,
 } from "../db";
+import { publicOrigin } from "../entrances";
 import { suspensionRejection } from "../policy";
 import { allow } from "../ratelimit";
 import { fail, ok, tooMany } from "../respond";
@@ -49,7 +50,7 @@ async function ownedWatch(
 }
 
 async function view(watch: Watch, request: Request): Promise<Record<string, unknown>> {
-  return { ...watchView(watch, new URL(request.url).origin), ...(await watchDetails(watch)) };
+  return { ...watchView(watch, publicOrigin(new URL(request.url))), ...(await watchDetails(watch)) };
 }
 
 /**

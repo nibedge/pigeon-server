@@ -76,13 +76,14 @@ console.log("\n★ 加密消息截不动：413 并写明字节数");
 
 console.log("\n★ 长正文：截短后照常投递，响应带 truncated");
 {
-  const r = await send("POST", `/${key}`, { json: { title: "构建日志", body: "错".repeat(5000), badge: "3", call: "1" } });
+  const r = await send("POST", `/${key}`, { json: { title: "构建日志", body: "错".repeat(5000), badge: "3", volume: "5", call: "1" } });
   const data = r.json?.data ?? {};
   check("★ 5000 个汉字不是 413（服务端截短，不整条拒掉）", r.status !== 413, JSON.stringify(r.json));
   check("★ 响应带 truncated: true", data.truncated === true, JSON.stringify(data));
   check("★ warnings 用中文说了截掉的是正文", Array.isArray(data.warnings) && data.warnings.some((w) => w.includes("正文")), JSON.stringify(data.warnings));
   check("★ 顶层带这次的消息 id（没给就由服务端生成）", typeof data.id === "string" && data.id.length > 0, JSON.stringify(data));
-  check("★ ignored 列出这一版不生效的参数（call 现在生效了，不再列）", JSON.stringify(data.ignored) === JSON.stringify(["badge"]), JSON.stringify(data.ignored));
+  check("★ ignored 列出这一版不生效的参数（call、badge 现在生效了，不再列）", JSON.stringify(data.ignored) === JSON.stringify(["volume"]), JSON.stringify(data.ignored));
+  check("★ badge 的提示在 warnings 里：接收方要在设置里选这个通道来设图标数字", Array.isArray(data.warnings) && data.warnings.some((w) => w.includes("接收方要在设置里选这个通道来设图标数字")), JSON.stringify(data.warnings));
   check("call=1 怎么处理的写在 warnings 里", Array.isArray(data.warnings) && data.warnings.some((w) => w.includes("call=1")), JSON.stringify(data.warnings));
 }
 
@@ -179,8 +180,8 @@ console.log("\n★ 只收加密：密文 + 明文也拒");
 
 console.log("\n★ /push 批量");
 {
-  const many = await send("POST", "/push", { json: { device_keys: Array.from({ length: 21 }, (_, i) => `k${i}xxxxxx`), body: "b" } });
-  check("★ 一次最多 20 个 key", many.status === 400 && (many.json?.message ?? "").includes("20"), JSON.stringify(many.json));
+  const many = await send("POST", "/push", { json: { device_keys: Array.from({ length: 29 }, (_, i) => `k${i}xxxxxx`), body: "b" } });
+  check("★ 一次最多 28 个 key（按预算算，见 push.ts MAX_BATCH_KEYS）", many.status === 400 && (many.json?.message ?? "").includes("28"), JSON.stringify(many.json));
   const dd = await send("POST", `/account/${account.account_id}/channels`, { secret: account.secret, json: { name: "去重" } });
   const ddCh = dd.json?.data?.channel ?? {};
   await send("PATCH", `/account/${account.account_id}/channels/${ddCh.id}`, { secret: account.secret, json: { policy: { dedupeWindow: 600 } } });

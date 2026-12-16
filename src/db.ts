@@ -9,7 +9,9 @@ import type {
   Device,
   Env,
   Folder,
+  GroupPref,
   Invite,
+  KeyGrace,
   KeyPointer,
   Report,
   Watch,
@@ -300,9 +302,10 @@ export async function authenticate(
 
 // ── 通道 ────────────────────────────────────────────────────────────
 
-async function putKeyPointer(env: Env, key: string, id: string): Promise<void> {
+/** ttlSeconds：只给「旧地址再用 7 天」的旧指针，到点由存储自己删（推送时以通道上记的 keyGrace 为准，见 resolveChannel） */
+async function putKeyPointer(env: Env, key: string, id: string, ttlSeconds?: number): Promise<void> {
   const pointer: KeyPointer = { id };
-  await env.PIGEON_KV.put(KEY + key, JSON.stringify(pointer));
+  await env.PIGEON_KV.put(KEY + key, JSON.stringify(pointer), ttlSeconds === undefined ? undefined : { expirationTtl: Math.max(60, Math.ceil(ttlSeconds)) });
 }
 
 type Suspension = NonNullable<Channel["suspended"]>;
@@ -362,6 +365,9 @@ export async function putChannel(env: Env, channel: Channel): Promise<void> {
         channel.scope = "group";
       } else channel.scope = "personal";
     }
+    // 「旧地址再用 7 天」过了期的：旧地址早已停用，不必再跟着通道留着（墓碑另记 30 天，见 tokens.ts；指针带着过期时间自己消失）。
+    // 放在合并之后：别处刚换地址记上的新一段宽限不会被这份旧副本抹掉
+    if (channel.keyGrace && channel.keyGrace.until <= Date.now()) delete channel.keyGrace;
     const record = overlay && channel.suspended === overlay ? { ...channel, suspended: undefined } : channel;
     await env.PIGEON_KV.put(CHANNEL + channel.id, JSON.stringify(record));
     rememberRecord(env, channel);
@@ -436,7 +442,7 @@ export async function listChannels(env: Env, account: Account): Promise<Channel[
 export async function resolveChannel(
   env: Env,
   key: string,
-): Promise<{ channel: Channel; recipients: Account[] } | null> {
+): Promise<{ channel: Channel; recipients: Account[]; oldKey?: KeyGrace } | null> {
   if (!isValidId(key)) return null;
   let pointer = await env.PIGEON_KV.get<Partial<KeyPointer> & { accountId?: string }>(
     KEY + key,
@@ -452,9 +458,30 @@ export async function resolveChannel(
   if (!pointer?.id) return null;
 
   const channel = await getChannel(env, pointer.id);
-  // key 换过之后，旧指针即使因为某次失败没删干净，也不能再生效
-  if (!channel || channel.key !== key) return null;
+  if (!channel) return null;
+  // key 换过之后，旧指针即使因为某次失败没删干净，也不能再生效 —— 除非创建者换地址时选了「旧地址再用 7 天」、
+  // 还在这几天里（只认通道上记着的那一个，见 keyGraceOf）。oldKey 让入口提醒创建者、在回应里提示发送方（见 tokens.ts noteOldKeyUse）
+  if (channel.key !== key) {
+    const grace = keyGraceOf(channel);
+    if (!grace || grace.key !== key) return null;
+    return { channel, recipients: await recipientsOf(env, channel), oldKey: grace };
+  }
   return { channel, recipients: await recipientsOf(env, channel) };
+}
+
+/**
+ * 通道上还在生效的「旧地址再用 7 天」：没到期、通道还是个人通道。群组一概不认 ——
+ * 个人通道时代的地址不能借宽限往一群人手机上推（升级时本来就会去掉，见 tokens.ts markGroupUpgrade，这里再挡一道）
+ */
+export function keyGraceOf(channel: Channel, now = Date.now()): KeyGrace | undefined {
+  const grace = channel.keyGrace;
+  if (!grace || typeof grace.key !== "string" || typeof grace.until !== "number") return undefined;
+  return grace.until > now && !isGroupChannel(channel) ? grace : undefined;
+}
+
+/** 宽限里的旧地址停用了：删掉它的指针（带着过期时间，删不掉也会自己消失；推送时本来也只认通道上记着的） */
+export async function dropGracePointer(env: Env, grace: KeyGrace): Promise<void> {
+  if (isValidId(grace.key)) await env.PIGEON_KV.delete(KEY + grace.key).catch(() => {});
 }
 
 /** 通道的全部接收者：创建者 + 成员。已经不存在的账号自然被跳过 */
@@ -473,17 +500,60 @@ export async function recipientsOf(env: Env, channel: Channel): Promise<Account[
  * 顺序刻意：先写新指针、再改通道、最后删旧指针。中途失败时旧地址仍然有效
  * （通道记录里还是旧 key），不会出现新旧两个地址同时失效的窗口 ——
  * 对告警系统来说，「暂时没换成」远好过「暂时谁都推不进来」。
+ *
+ * replacement：换成指定的 key，而不是新生成一个 —— 只给「恢复旧地址」用，调用方已经核对过它是这个通道
+ * 30 天内换下来的（见 tokens.ts restoreRetiredKey）。它的指针万一指着别的通道，宁可报错也不抢过来
+ *
+ * graceUntil：创建者选了「旧地址再用 7 天」（见 tokens.ts keyGracePlan）—— 旧地址到这个时刻为止照常能推。
+ * 通道上记着旧地址和停用时刻（keyGrace），旧指针留到那时、带上过期时间。群组不给，换完照样立即作废。
+ * 宽限只给最近换下的那一个：不管这次怎么换（再换一次、恢复旧地址、升级为群组），上一个还在宽限里的旧地址都当场停用。
+ * 调用方看 channel.keyGrace 就知道这次留没留
  */
-export async function rotateKey(env: Env, channel: Channel): Promise<string> {
+export async function rotateKey(env: Env, channel: Channel, replacement?: string, graceUntil?: number): Promise<string> {
+  return (await rotateChannelKey(env, channel, replacement, graceUntil)).key;
+}
+
+/**
+ * 同 rotateKey，另回这一下换下的是哪个地址（replaced）。加锁时会重读通道：两台设备同时换，后一个换下的是前一个刚换上的，
+ * 不是它自己先前读到的那个 —— 墓碑、宽限都得立在真正换下的那个上（见 routes/account.ts handleRotateKey）
+ */
+export async function rotateChannelKey(
+  env: Env,
+  channel: Channel,
+  replacement?: string,
+  graceUntil?: number,
+): Promise<{ key: string; replaced: string }> {
   return withStorageMutation(env, async () => {
     if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) throw new Error("Channel no longer exists"); refreshRecord(env, channel, fresh); }
     const oldKey = channel.key;
-    const newKey = newId();
+    const newKey = replacement ?? newId();
+    if (newKey === oldKey) return { key: newKey, replaced: oldKey };
+    if (replacement !== undefined) {
+      const taken = await env.PIGEON_KV.get<Partial<KeyPointer>>(KEY + replacement, "json");
+      if (taken?.id && taken.id !== channel.id) throw new Error("Key belongs to another channel");
+    }
+    const now = Date.now();
+    const ending = keyGraceOf(channel, now);
+    const keepOld = graceUntil !== undefined && graceUntil > now && !isGroupChannel(channel);
     await putKeyPointer(env, newKey, channel.id);
     channel.key = newKey;
+    if (keepOld) channel.keyGrace = { key: oldKey, until: graceUntil };
+    else delete channel.keyGrace;
     await putChannel(env, channel);
-    await env.PIGEON_KV.delete(KEY + oldKey);
-    return newKey;
+    if (keepOld) {
+      // 旧指针本来就在，重写一遍只为带上过期时间（宽限期满后再留一小时，推送时以通道上记的为准）。写不成也无妨：它照样只在宽限里管用
+      await putKeyPointer(env, oldKey, channel.id, (graceUntil - now) / 1000 + 3600).catch(() => {});
+    } else {
+      await env.PIGEON_KV.delete(KEY + oldKey);
+    }
+    // 上一个还在宽限里的旧地址随之停用：删指针，墓碑改成从现在算 30 天。
+    // 换回来的正是它（宽限里撤销更换）的不动：指针刚写成长期的，墓碑恢复时删掉
+    if (ending && ending.key !== newKey) {
+      await dropGracePointer(env, ending);
+      const { closeKeyGrace } = await import("./tokens");
+      await closeKeyGrace(env, channel.id, ending, now).catch(() => {});
+    }
+    return { key: newKey, replaced: oldKey };
   });
 }
 
@@ -502,6 +572,8 @@ export async function deleteChannel(
   return withStorageMutation(env, async () => {
     if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) return; refreshRecord(env, channel, fresh); }
     await env.PIGEON_KV.delete(KEY + channel.key);
+    // 还在「旧地址再用 7 天」里的旧地址：指针一并删掉
+    if (channel.keyGrace) await dropGracePointer(env, channel.keyGrace);
     if (!options.watchesDone) await deleteWatchesOf(env, channel.ownerId, channel.id);
     await env.PIGEON_KV.delete(CHANNEL + channel.id);
     for (const id of [channel.ownerId, ...channel.memberIds]) {
@@ -522,7 +594,7 @@ export async function deleteChannel(
   });
 }
 
-/** 通道离开了这个人的列表：连带清掉他为它设的置顶、免打扰、分组归属、铃声、备注名、图片开关、紧急授权、最低级别和保管的密钥 */
+/** 通道离开了这个人的列表：连带清掉他为它设的置顶、免打扰、分组归属、铃声、备注名、图片开关、紧急授权、最低级别、分组设置和保管的密钥 */
 export function forgetChannel(account: Account, channelId: string): void {
   const prefs = account.prefs;
   if (prefs) {
@@ -535,6 +607,13 @@ export function forgetChannel(account: Account, channelId: string): void {
     if (prefs.critical) delete prefs.critical[channelId];
     if (prefs.minLevel) delete prefs.minLevel[channelId];
     if (prefs.readThrough) delete prefs.readThrough[channelId];
+    // 分组设置的键是「通道 id:摘要」：这个通道的整批一起删
+    if (prefs.groups) {
+      for (const key of Object.keys(prefs.groups)) {
+        if (key.startsWith(`${channelId}:`)) delete prefs.groups[key];
+      }
+      if (Object.keys(prefs.groups).length === 0) delete prefs.groups;
+    }
   }
   if (account.wrappedKeys) delete account.wrappedKeys[channelId];
 }
@@ -546,11 +625,15 @@ export async function promoteGroupChannel(env: Env, channel: Channel): Promise<v
   if (!env.SECURITY) return;
   await requireGroupIdentity(env, channel.ownerId);
   if (isGroupChannel(channel)) { channel.scope = "group"; return; }
-  const { forgetTokens, retireKey } = await import("./tokens");
+  const { forgetTokens, markGroupUpgrade, retireKey } = await import("./tokens");
+  // 升级之前换下的地址封死、记下升级时刻，再清令牌：清令牌会连清单一起删，之后就找不到它们了
+  const now = Date.now();
+  await markGroupUpgrade(env, channel, now);
   await forgetTokens(env, channel.id);
   const old = channel.key;
   await rotateKey(env, channel);
-  await retireKey(env, channel, old);
+  // 这一下换下的个人地址当场封死，永远不能恢复
+  await retireKey(env, channel, old, now, "group");
   channel.scope = "group";
   await putChannel(env, channel);
 }
@@ -619,6 +702,12 @@ export async function joinChannel(
     // 已经是成员时顺手补齐索引（上面那步），修复任何历史遗留的不一致
     if (alreadyMember) return "already";
 
+    // 第一个人加入，个人通道就成了群：之前换下的地址不能再恢复（见 tokens.ts restoreRefusal）。
+    // 大陆部署在上面 promoteGroupChannel 里已经办过了，这里看到的已经是群
+    if (!isGroupChannel(channel)) {
+      const { markGroupUpgrade } = await import("./tokens");
+      await markGroupUpgrade(env, channel);
+    }
     channel.memberIds.push(account.id);
     await putChannel(env, channel);
     return "joined";
@@ -1211,6 +1300,15 @@ const MAX_IMAGES = 200;
 /** 紧急授权、最低级别的条数上限，理由同上 */
 const MAX_RECEIVER_RULES = 200;
 /**
+ * 分组设置（prefs.groups）的条数上限，和 App 的 GroupSettings.maxEntries 一致（App 满了就不让再加，说清楚）。
+ * 过期的免打扰不算：清洗时已经丢掉了。一条最多百来个字节，满了整张表约 30 KB
+ */
+export const MAX_GROUP_SETTINGS = 200;
+/** 分组设置的键：「通道 id:摘要」，摘要是 32 个小写十六进制（见 receivers.ts groupSettingKey） */
+const GROUP_SETTING_KEY = /^([A-Za-z0-9_-]{6,64}):[0-9a-f]{32}$/;
+/** 按级别的铃声（prefs.levelSounds）认的级别：只有这两档。照 App 的写法原样，不做别名 —— App 拿服务端回来的和自己发的逐条比对 */
+const LEVEL_SOUND_KEYS = new Set(["timeSensitive", "critical"]);
+/**
  * 最低提醒级别认的写法 → 规范写法。critical 也收：「只提醒紧急的」不等于把群静音 ——
  * 免打扰连没授权的 critical 一起压成静默，这一档只压紧急以下的，紧急照样按时效性响（见 receivers.ts）。
  * 用 Map 不用对象字面量：值是接口交上来的任意字符串，"constructor" 这种会从对象原型上查到东西
@@ -1226,10 +1324,12 @@ const FLOOR_LEVELS = new Map<string, "passive" | "active" | "timeSensitive" | "c
 /**
  * 表类偏好：以通道 id 为键的对象。prefs_patch 对它们逐条合并，其余偏好（置顶、分组这样的数组，
  * 默认铃声这样的单值）整项替换（见 patchPrefs）。
- * 以后再加「通道 id → 值」这种偏好，要加进这里 —— 不加的话它按整项替换，两台设备各改一条又会互相覆盖
+ * 以后再加「通道 id → 值」这种偏好，要加进这里 —— 不加的话它按整项替换，两台设备各改一条又会互相覆盖。
+ * 分组设置（键是「通道 id:摘要」）、按级别的铃声（键是级别名）也按条目合并：先设了时效性、再设紧急，
+ * 补丁只带紧急那一条，时效性那条不能丢。分组设置的一条是个对象，整条替换（两台设备同时改同一个分组，后到的为准）
  */
 export const TABLE_PREFS: readonly (keyof AccountPrefs)[] = [
-  "mutes", "folderOf", "sounds", "aliases", "images", "critical", "minLevel",
+  "mutes", "folderOf", "sounds", "aliases", "images", "critical", "minLevel", "groups", "levelSounds",
 ];
 const TABLE_PREF_SET = new Set<string>(TABLE_PREFS);
 
@@ -1288,9 +1388,11 @@ export function patchPrefs(
  * 已经上线的老版 App（1.0 (15)）不认识的偏好项。它交整份偏好时压根不带这些键 —— 照整份替换办，
  * 同一账号另一台新版设备设的图片开关，会被老设备随手改个置顶就清空。所以整份提交里没提到的这几项
  * 原样保留，要清空得明说（给空对象，或用 prefs_patch 给 null）。以后再加偏好项也加进来；
- * 新版 App 用 prefs_patch，不受影响
+ * 新版 App 用 prefs_patch，不受影响。分组设置、按级别的铃声也是 1.0 (15) 不认识的
  */
-export const PREFS_KEPT_ON_REPLACE: readonly (keyof AccountPrefs)[] = ["images", "critical", "minLevel"];
+export const PREFS_KEPT_ON_REPLACE: readonly (keyof AccountPrefs)[] = [
+  "images", "critical", "minLevel", "groups", "levelSounds", "channelSoundsFirst",
+];
 
 /** PATCH /account 的 prefs（整份替换）：换成提交的这份，老版 App 不认识的项没提到就留着。返回的还没清洗 */
 export function replacePrefs(current: AccountPrefs | undefined, raw: unknown): Record<string, unknown> {
@@ -1424,11 +1526,55 @@ export function sanitizePrefs(raw: unknown, channelIds: string[], now = Date.now
     if (Object.keys(minLevel).length) prefs.minLevel = minLevel;
   }
 
+  // 分组设置：键要是「认识的通道 id:摘要」，值是对象。每项各自校验，不合格的那一项丢掉、别的留着；一项都不剩的整条丢掉
+  // （过期的免打扰就这样清掉，不算进条数）。整条是 null、数字这种坏数据只丢这一条，不连累整份偏好
+  if (isPlainObject(input.groups)) {
+    const groups: Record<string, GroupPref> = {};
+    let count = 0;
+    for (const [key, raw] of Object.entries(input.groups)) {
+      const channelId = GROUP_SETTING_KEY.exec(key)?.[1];
+      if (!channelId || !known.has(channelId) || !isPlainObject(raw)) continue;
+      const entry = sanitizeGroupPref(raw, now);
+      if (!entry) continue;
+      groups[key] = entry;
+      if (++count >= MAX_GROUP_SETTINGS) break;
+    }
+    if (count) prefs.groups = groups;
+  }
+
+  // 按级别的铃声：只认时效性、紧急两档，文件名和逐通道的铃声一样校验（会拿去拼文件路径）
+  if (isPlainObject(input.levelSounds)) {
+    const levelSounds: Partial<Record<"timeSensitive" | "critical", string>> = {};
+    for (const [level, file] of Object.entries(input.levelSounds)) {
+      if (!LEVEL_SOUND_KEYS.has(level) || typeof file !== "string" || !SOUND_FILE.test(file)) continue;
+      levelSounds[level as "timeSensitive" | "critical"] = file;
+    }
+    if (Object.keys(levelSounds).length) prefs.levelSounds = levelSounds;
+  }
+  // 只存 true：关掉时 App 给顶层 null
+  if (input.channelSoundsFirst === true) prefs.channelSoundsFirst = true;
+
   // 多设备已读水位：只留认识的通道、正数，截掉比现在晚太多的（见 readthrough.ts）
   const readThrough = sanitizeReadThrough(input.readThrough, known, now);
   if (readThrough) prefs.readThrough = readThrough;
 
   return prefs;
+}
+
+/**
+ * 清洗分组设置的一条（见 GroupPref）。免打扰：0 = 一直，过期的丢掉，最长一年（同通道免打扰）；
+ * 铃声：同逐通道的铃声校验；只静默送达：只认 true。什么都不剩是 undefined
+ */
+function sanitizeGroupPref(raw: Record<string, unknown>, now: number): GroupPref | undefined {
+  const entry: GroupPref = {};
+  const mute = raw.mute;
+  if (typeof mute === "number" && Number.isFinite(mute)) {
+    if (mute === 0) entry.mute = 0;
+    else if (mute > now) entry.mute = Math.min(Math.floor(mute), now + MUTE_MAX_MS);
+  }
+  if (typeof raw.sound === "string" && SOUND_FILE.test(raw.sound)) entry.sound = raw.sound;
+  if (raw.quiet === true) entry.quiet = true;
+  return Object.keys(entry).length > 0 ? entry : undefined;
 }
 
 /** 这个人此刻是否把这个通道设成了免打扰 */

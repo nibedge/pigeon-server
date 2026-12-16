@@ -13,6 +13,7 @@ import {
 import { allow } from "../ratelimit";
 import { fail, ok, tooMany } from "../respond";
 import { alertParams, REMINDER_CRON } from "../watch";
+import { said, serverMessage } from "../servertext";
 import type { Account, ApnsEnv, Channel, Device, Env, PushResult } from "../types";
 import { readJSON, requireAuth } from "./account";
 
@@ -390,10 +391,10 @@ async function roundTrip(
   // 指定了本机：只给本机推通知，本机不在账号里就一台都不推；没指定：每台都推
   const alerts = prefix ? (thisDevice ? [thisDevice] : []) : auth.devices;
   const probes = auth.devices.filter((d) => !alerts.includes(d));
+  // 服务端写的话带本地化的键，App 按自己的语言显示（见 servertext.ts）
   const payload = buildPayload(
     {
-      title: "通知体检",
-      body: "看到这条，说明推送是通的。它用来量从服务器到这台设备要多久",
+      ...serverMessage(said("通知体检"), said("看到这条，说明推送是通的。它用来量从服务器到这台设备要多久")),
       level: "passive",
       isArchive: "0",
       group: "selftest",
@@ -458,8 +459,7 @@ async function startDrill(
   // 和监控告警同一套叠法（见 watch.ts alertParams）：通道设的铃声、分组这些照用，级别和重复提醒由演练定。
   // 不进历史：演练不是一件真发生过的事，不该留在通道的记录里
   const params = alertParams(channel, {}, {
-    title: "告警演练",
-    body: "这是一次演练，不是真的告警。约一分钟后会再提醒一次；点「知道了，别再提醒」就停",
+    ...serverMessage(said("告警演练"), said("这是一次演练，不是真的告警。约一分钟后会再提醒一次；点「知道了，别再提醒」就停")),
     level: "timeSensitive",
     status: "firing",
     id: nonce,
@@ -530,8 +530,7 @@ async function resolveDrill(env: Env, auth: Account, raw: unknown): Promise<Resp
   // 先看有没有人点过「知道了」：推「已恢复」时认领会被清掉
   const acked = await isAcked(env, channel.id, id).catch(() => false);
   const params = alertParams(channel, {}, {
-    title: "演练结束",
-    body: "这是演练的「已恢复」。真告警恢复时也是这样收尾",
+    ...serverMessage(said("演练结束"), said("这是演练的「已恢复」。真告警恢复时也是这样收尾")),
     level: "active",
     status: "resolved",
     id,

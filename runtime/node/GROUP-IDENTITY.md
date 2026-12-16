@@ -4,7 +4,7 @@ This is the candidate implementation for assessment. It is not a regulatory conc
 
 ## Capabilities and switches
 
-`GET /service-capabilities` reports `identity_verification_scope: "group"`, `identity_verification: "mobile_phone"`, `identity_verification_enabled`, `groups_enabled`, `registration_enabled`, and the current `policy_version` (`cn-2026-11-20-v2`). A missing scope in an older server means account-wide verification. Each of the three runtime switches defaults to false. Enabling identity verification without a configured provider makes startup fail; configuring credentials alone does not enable it.
+`GET /service-capabilities` reports `identity_verification_scope: "group"`, `identity_verification: "mobile_phone"`, `identity_verification_enabled`, `groups_enabled`, `registration_enabled`, and the current `policy_version` (`cn-2026-12-03-v3`). A missing scope in an older server means account-wide verification. Each of the three runtime switches defaults to false. Enabling identity verification without a configured provider makes startup fail; configuring credentials alone does not enable it.
 
 Personal registration accepts the existing device fields plus `privacy_version`, `accept_privacy: true`, and `accept_apns: true`. No phone proof is required. Personal Webhooks, monitoring and multiple devices on the same account use ordinary account credentials. The account's accepted policy and APNs consent are stored in `account_controls`; provisioning or missing controls cannot publish.
 

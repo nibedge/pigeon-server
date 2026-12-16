@@ -385,12 +385,39 @@ console.log("\n★ 四份隐私政策说的是同一件事：离线补收、iClo
     const missing = facts.filter((fact) => !text.includes(fact));
     check(`★ ${name}：离线补收默认开、只存自己的个人通道、最长 72 小时、收到或关掉即删；iCloud 历史、头像缓存的清理、ttl 交给 APNs 都写到了`, missing.length === 0, missing.join(" | "));
   }
+  // 自己通道在 App 里选的通知头像（App 的 Shared/ChannelAvatar.swift）：只存本机、不进备份；和通道名一起登记给 iOS，
+  // 粗体改成消息标题时标题也登记；改了、删通道、退出时抹掉。不再说「不加载图片时不登记」（选的头像不用下载，照样登记）。
+  // 新建通道默认粗体写消息标题（App 的 ChannelAvatar.Setting.newChannel）：不再说「粗体默认写通道名」；
+  // 认出验证码的那条照写通道名，标题和验证码都不登记（App 的 SenderAvatar.plan 的 code）
+  for (const [name, text, facts, stales] of [
+    ["国际服务·中文", zh, ["给通道选一个头像", "只存在你的设备上", "不进 iCloud 和电脑上的备份", "头像（图标或你选的照片）", "每条消息的标题也作为发送方的名字登记给 iOS，正文仍不登记", "以及你选的全部头像和照片", "你选的头像和照片，以及登记给 iOS 的记录",
+      "默认用通道图标、粗体写消息标题", "粗体那一行写消息标题时（在 App 里新建的通道默认如此）", "认出了验证码的那一条照写通道名，标题和验证码都不登记"], ["不下载图标、也不登记", "粗体那一行默认写通道名"]],
+    ["国际服务·英文", en, ["choose an avatar for the channel", "stored only on your device", "excluded from iCloud and computer backups", "avatar (the icon or the photo you chose)", "is also registered with iOS as the sender's name; the body is still never registered", "and every avatar and photo you chose", "the avatars and photos you chose, and what it registered with iOS",
+      "use the channel icon and show the message title in bold by default", "When it shows the message title (the default for channels created in the App)", "keeps the channel name in bold, so neither its title nor the code is registered"], ["the icon is not downloaded or registered", "The bold line shows the channel name by default"]],
+    ["大陆服务·中文", cnZh, ["为通道选择头像", "仅存储在您的设备上", "不进入 iCloud 或电脑备份", "头像（图标或您选择的照片）", "标题也作为发送方名称登记给 iOS，正文仍不登记", "以及您选择的全部头像和照片",
+      "默认使用通道图标、粗体行显示消息标题", "粗体行显示消息标题时（在 App 中新建通道的默认设置）", "识别出验证码的消息粗体行仍显示通道名，其标题和验证码均不登记"], ["不下载、不登记", "通知粗体行默认显示通道名"]],
+    ["大陆服务·英文", cnEn, ["choose an avatar for the channel", "stored only on your device", "excluded from iCloud and computer backups", "avatar (the icon or the photo you chose)", "is also registered with iOS as the sender's name; the body is still not registered", "and every avatar and photo you chose",
+      "use the channel icon and show the message title in bold by default", "When it shows the message title (the default for channels created in the app)", "keeps the channel name in bold, so neither its title nor the code is registered"], ["neither downloaded nor registered", "shows the channel name by default"]],
+  ]) {
+    const missing = facts.filter((fact) => !text.includes(fact));
+    const left = stales.filter((stale) => text.includes(stale));
+    check(`★ ${name}：选的通知头像只存本机、登记什么（新建通道粗体写标题、标题登记；验证码不登记）、什么时候抹掉都写到了`, missing.length === 0 && left.length === 0, [...missing, ...left.map((stale) => `还写着「${stale}」`)].join(" | "));
+  }
   // 按保留规则清理的，只在开着 iCloud 历史的几台设备规则一样时才在 iCloud 里删（App 的 CloudHistoryPlan.prunesFollow）
   check("★ 不再说按保留规则清理的一律从 iCloud 里删", !zh.includes("按保留规则清理的，iCloud 里也删") && !en.includes("expired or cleaned up by your retention setting are removed from iCloud too")
     && !cnZh.includes("过期或按保留规则清理的消息同步删除") && !cnEn.includes("expired or cleaned up by your retention setting are removed from iCloud too"));
   check("★ 不再说通知历史「只存在你自己的设备上」", !zh.includes("只存在你自己的设备上") && !en.includes("only on your own devices") && !en.includes("Notification history stays on your devices."));
   check("★ 不再说普通通知一律不设 APNs 过期时间", !zh.includes("普通通知未显式设置") && !en.includes("do not explicitly set an APNs") && !cnZh.includes("当前普通通知未显式指定") && !cnEn.includes("currently do not specify"));
   check("大陆两份不再说正文「默认不持久化」", !cnZh.includes("默认不持久化") && !cnEn.includes("not persisted by default"));
+  // 支持 Pigeon 的 App 内购买（App 的 Core/SupportLedger.swift）：付款由 Apple 处理、服务端收不到购买信息，
+  // 支持记录自动存在设备上和用户自己的 iCloud 键值存储里 —— 不用打开什么开关，所以四份都要写明
+  const purchaseFacts = [
+    ["国际服务·中文", zh, ["支持 Pigeon（App 内购买）", "付款全部由 Apple 处理", "收不到任何购买信息", "iCloud 键值存储"]],
+    ["国际服务·英文", en, ["Supporting Pigeon (in-app purchases)", "all payments are handled by Apple", "receive no purchase information", "iCloud key-value storage"]],
+    ["大陆服务·中文", cnZh, ["支持 Pigeon（App 内购买）", "付款全部由 Apple 处理", "不接收任何购买信息", "iCloud 键值存储"]],
+    ["大陆服务·英文", cnEn, ["Supporting Pigeon (in-app purchases)", "All payments are handled by Apple", "receive no purchase information", "iCloud key-value storage"]],
+  ].flatMap(([name, text, facts]) => facts.filter((fact) => !text.includes(fact)).map((fact) => `${name}: ${fact}`));
+  check("★ 四份隐私政策都写明：支持 Pigeon 的付款由 Apple 处理、服务端收不到购买信息，支持记录在设备上和用户自己的 iCloud 键值存储里", purchaseFacts.length === 0, purchaseFacts.join(" | "));
   // 链接铃声和图片一样从发送方的地址直接下载（只在自己建的通道里），加入的群一律不下（App 的 RemoteSound）
   const linkSound = [
     ["国际服务·中文", zh, ["链接铃声（soundUrl）", "IP 地址", "加入的群组一律不下载链接铃声"]],

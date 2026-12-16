@@ -157,7 +157,8 @@ for (const language of ["zh", "en"]) {
   for (const m of page.matchAll(/<pre>([\s\S]*?)<\/pre>/g)) {
     for (const line of unescapeHtml(m[1]).split("\n")) if (line.trim().startsWith("curl ")) commands.push(line.trim());
   }
-  const runnable = commands.filter((c) => c.includes("{key}") && !/\{id\}|\{通道加密密钥\}/.test(c) && !/\s-(s?O|fsSL)\s/.test(c));
+  // 批次编号（{id} / {编号}）照抄填不出来：查批次结果的那条不跑
+  const runnable = commands.filter((c) => c.includes("{key}") && !/\{id\}|\{编号\}|\{通道加密密钥\}/.test(c) && !/\s-(s?O|fsSL)\s/.test(c));
   check("文档里至少有 12 条能直接跑的 curl", runnable.length >= 12, `${runnable.length}/${commands.length}`);
   for (const command of runnable) {
     // 回执查询不推送：不必等长轮询到点，也不要求推出东西

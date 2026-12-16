@@ -1,0 +1,92 @@
+[
+  {
+    "channel": "chan01",
+    "group": "backup",
+    "key": "chan01:141952635e27738715b008fb4f950d84",
+    "note": "plain ASCII group"
+  },
+  {
+    "channel": "chan01",
+    "group": "  backup \n",
+    "key": "chan01:141952635e27738715b008fb4f950d84",
+    "note": "leading/trailing spaces and newline are trimmed"
+  },
+  {
+    "channel": "chan02",
+    "group": "backup",
+    "key": "chan02:0a010e4396236daf30f9b646d2a894c5",
+    "note": "same group name in another channel gives another key"
+  },
+  {
+    "channel": "chan01",
+    "group": "Backup",
+    "key": "chan01:8f7c73043d7b2e03d89d3802b04ec4bc",
+    "note": "case-sensitive"
+  },
+  {
+    "channel": "abcDEF_-12",
+    "group": "磁盘",
+    "key": "abcDEF_-12:b1e3a808cb15fd3842783780c80d4c98",
+    "note": "Chinese group"
+  },
+  {
+    "channel": "abcDEF_-12",
+    "group": "NAS 机房 / 2F",
+    "key": "abcDEF_-12:6d7a87c2782f45805b2d08bb3a7c7453",
+    "note": "inner spaces kept"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "🚨 prod",
+    "key": "x7Yq9w:90b09d449979a65eb151ee27f7687213",
+    "note": "emoji"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "　全角　",
+    "key": "x7Yq9w:a7ab833ce7c5227d80a44520d4028c09",
+    "note": "ideographic space U+3000 trimmed on both sides"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "\tdisk\r\n",
+    "key": "x7Yq9w:4f6f9fa1c604691be8eb828720913251",
+    "note": "tab, CR, LF trimmed"
+  },
+  {
+    "channel": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2",
+    "group": "g",
+    "key": "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0U1v2W3x4Y5z6A7b8C9d0E1f2:ea71db27129d42e8c37af616355da768",
+    "note": "64-char channel id"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "\u0085nel\u0085",
+    "key": "x7Yq9w:c3d0dc1f2c7dcb9d47a6851c782eaccc",
+    "note": "U+0085 (next line) trimmed on both sides, as Swift whitespacesAndNewlines does"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "﻿bom",
+    "key": "x7Yq9w:83c5909531a81c70dab167210a6099fb",
+    "note": "one leading U+FEFF is dropped as a byte order mark when iOS parses JSON (JSONSerialization)"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "bom﻿",
+    "key": "x7Yq9w:ca5e5da431f142c7a43e26c843cde57f",
+    "note": "a trailing U+FEFF is not whitespace and is kept, unlike JS trim()"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": "​zw​",
+    "key": "x7Yq9w:49f4018554af0138b5daf85d7ca62973",
+    "note": "U+200B (zero-width space) trimmed, as Swift does and JS trim() does not"
+  },
+  {
+    "channel": "x7Yq9w",
+    "group": " a b ",
+    "key": "x7Yq9w:69e4718061329864799162682565ad45",
+    "note": "no-break space U+00A0 trimmed, inner space kept"
+  }
+]

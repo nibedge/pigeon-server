@@ -255,6 +255,7 @@ export function summaryMessage(list: AlertMessage[], plan: AlertPlan, lead = "Âè
 export const alertmanager: Adapter = {
   name: "alertmanager",
   label: "Alertmanager",
+  source: "Alertmanager",
   async render(body): Promise<PushParams | null> {
     const plan = await planAlerts(body);
     if (!plan || plan.messages.length === 0) return null;

@@ -22,6 +22,14 @@ export function fail(status: number, message: string, data?: unknown): Response 
   );
 }
 
+/** 收下了、还没做完（后台排队推的批量推送，见 batch.ts）：202，信封照旧 */
+export function accepted(message: string, data?: unknown): Response {
+  return new Response(
+    JSON.stringify({ code: 202, message, data, timestamp: now() }),
+    { status: 202, headers: JSON_HEADERS },
+  );
+}
+
 /** 这次没做完、过一会儿整个请求再来一次：503 + Retry-After */
 export function retryLater(message: string, data: unknown, retryAfter = 60): Response {
   return new Response(

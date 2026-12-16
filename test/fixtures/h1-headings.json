@@ -1,0 +1,157 @@
+[
+  {
+    "note": "基本：一级标题提成标题，正文从下一行起",
+    "markdown": "# 部署完成\n\n- 用时 **3** 分钟\n- 版本 v2.3",
+    "title": "部署完成",
+    "body": "• 用时 3 分钟\n• 版本 v2.3"
+  },
+  {
+    "note": "标题里的链接只留文字，网址不进标题",
+    "markdown": "# 发布 [v1.2](https://example.com/r/1.2)\n正文",
+    "title": "发布 v1.2",
+    "body": "正文"
+  },
+  {
+    "note": "全角括号、链接挨着中文",
+    "markdown": "# 【发布】[v2.0](https://x.y/z)（2026-12-01）\n- 新功能",
+    "title": "【发布】v2.0（2026-12-01）",
+    "body": "• 新功能"
+  },
+  {
+    "note": "发版说明的开头",
+    "markdown": "# [2.0.0](https://github.com/acme/app/compare/v1.9.0...v2.0.0) (2026-12-01)\n### Features\n- 新功能",
+    "title": "2.0.0 (2026-12-01)",
+    "body": "Features\n• 新功能"
+  },
+  {
+    "note": "图片只留说明文字",
+    "markdown": "# ![logo](https://x.y/a.png) 发版\n正文",
+    "title": "logo 发版",
+    "body": "正文"
+  },
+  {
+    "note": "去完记号什么都不剩：用去记号之前的样子",
+    "markdown": "# [](https://x.y)\n正文",
+    "title": "[](https://x.y)",
+    "body": "正文"
+  },
+  {
+    "note": "只有记号：用原样",
+    "markdown": "# **\n正文",
+    "title": "**",
+    "body": "正文"
+  },
+  {
+    "note": "行内记号、收尾的 # 去掉",
+    "markdown": "# **v2.3** 上线了 ##\n细节",
+    "title": "v2.3 上线了",
+    "body": "细节"
+  },
+  {
+    "note": "行内代码去掉反引号",
+    "markdown": "# `v2` 完成\n内容",
+    "title": "v2 完成",
+    "body": "内容"
+  },
+  {
+    "note": "转义的星号还原",
+    "markdown": "# \\*转义\\*\n内容",
+    "title": "*转义*",
+    "body": "内容"
+  },
+  {
+    "note": "下划线不当强调",
+    "markdown": "# snake_case_name\n内容",
+    "title": "snake_case_name",
+    "body": "内容"
+  },
+  {
+    "note": "「C#」的 # 不是收尾记号",
+    "markdown": "# 学 C#\n内容",
+    "title": "学 C#",
+    "body": "内容"
+  },
+  {
+    "note": "中间的 ## 留着",
+    "markdown": "# x ## y\n内容",
+    "title": "x ## y",
+    "body": "内容"
+  },
+  {
+    "note": "收尾只去一串 #",
+    "markdown": "# # #\n内容",
+    "title": "#",
+    "body": "内容"
+  },
+  {
+    "note": "只有 # 的不提",
+    "markdown": "# ###\n内容",
+    "title": null
+  },
+  {
+    "note": "# 后面什么都没有不提",
+    "markdown": "# \n内容",
+    "title": null
+  },
+  {
+    "note": "二级标题不提",
+    "markdown": "## Summary\n- a",
+    "title": null
+  },
+  {
+    "note": "# 后面没有空白不是标题",
+    "markdown": "#标签 不是标题\n- a",
+    "title": null
+  },
+  {
+    "note": "# 后面是制表符也算",
+    "markdown": "#\t制表符\n内容",
+    "title": "制表符",
+    "body": "内容"
+  },
+  {
+    "note": "行首最多 3 个空格",
+    "markdown": "   # 三个空格\n内容",
+    "title": "三个空格",
+    "body": "内容"
+  },
+  {
+    "note": "4 个空格是缩进的代码，不提",
+    "markdown": "    # 四个空格\n内容",
+    "title": null
+  },
+  {
+    "note": "前面只有空格、制表符的空行不算",
+    "markdown": "\n \t\n# 前面有空行\n\n正文 *斜*",
+    "title": "前面有空行",
+    "body": "正文 斜"
+  },
+  {
+    "note": "全角空格的一行不是空行（和服务端的 [ \\t] 一样）",
+    "markdown": "　\n# 全角空格那一行不算空行\n内容",
+    "title": null
+  },
+  {
+    "note": "第一行不是标题：后面的不提",
+    "markdown": "先说结论\n# 标题\n内容",
+    "title": null
+  },
+  {
+    "note": "Windows 换行",
+    "markdown": "# 标题\r\n\r\n正文\r\n",
+    "title": "标题",
+    "body": "正文"
+  },
+  {
+    "note": "整条只有一个标题：正文就是标题",
+    "markdown": "# 只有标题",
+    "title": "只有标题",
+    "body": "只有标题"
+  },
+  {
+    "note": "标题后面只有空行：同上",
+    "markdown": "# 只有标题\n\n\n",
+    "title": "只有标题",
+    "body": "只有标题"
+  }
+]

@@ -5,7 +5,7 @@
  * 通知就会变成 "undefined · undefined"，而推送本身仍然是 200，
  * 不测就只能等用户来报。
  */
-import { digest24, getAdapter, readableId } from "../.test-build/adapters.mjs";
+import { digest24, getAdapter, listAdapters, readableId } from "../.test-build/adapters.mjs";
 
 let failures = 0;
 function check(label, cond, detail = "") {
@@ -337,6 +337,18 @@ console.log("\nGrafana：分组 id 与状态");
     alerts: [alert("db-01", "firing", "a"), { ...alert("db-02", "firing", "b"), labels: { alertname: "x", severity: "critical" } }],
   });
   check("组里有一条在触发的 critical 就用 timeSensitive", critical.level === "timeSensitive", critical.level);
+}
+
+console.log("\n来源名：通知上的「来自」");
+{
+  // 入口（routes/hook.ts、routes/alertmanager.ts）把它写进 payload 的 from，App 显示「来自：Uptime Kuma」
+  const expected = { github: "GitHub", grafana: "Grafana", uptimekuma: "Uptime Kuma", alertmanager: "Alertmanager" };
+  for (const [name, source] of Object.entries(expected)) {
+    check(`★ ${name} 的来源名是「${source}」`, getAdapter(name)?.source === source, getAdapter(name)?.source);
+  }
+  check("通用 JSON 说不清是谁发的：没有来源名", getAdapter("json")?.source === undefined);
+  check("来源名都在 20 个字以内（和发送令牌的名字一样长）", listAdapters().every(({ name }) => Array.from(getAdapter(name)?.source ?? "").length <= 20));
+  check("每个适配器都想过要不要来源名：除了通用 JSON 都有", listAdapters().filter(({ name }) => !getAdapter(name)?.source).map(({ name }) => name).join() === "json");
 }
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);

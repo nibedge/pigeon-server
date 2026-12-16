@@ -1,5 +1,7 @@
 import { listAdapters } from "../adapters";
+import { batchKeyLimit, hasBatchQueue } from "../batch";
 import type { SweepTimes } from "../db";
+import { MAX_BATCH_KEYS } from "../push";
 import { ok } from "../respond";
 import type { Env } from "../types";
 
@@ -33,5 +35,7 @@ export function handleInfo(
     last_reminder_sweep_at: sweeps.reminders,
     // 服务端最后一次确认 APNs 通的时刻（毫秒），每轮监控巡检探一次。隔久了没变，就是推送发不出去了
     apns_ok_at: sweeps.apnsOk,
+    // POST /push 一次最多收几个 key、当场推完的最多几个、超过的是不是排进后台（见 batch.ts）。脚本据此决定要不要自己分批
+    batch: { max_keys: batchKeyLimit(env), sync_keys: env.DEPLOYMENT_REGION === "mainland" ? batchKeyLimit(env) : MAX_BATCH_KEYS, queued: env.DEPLOYMENT_REGION !== "mainland" && hasBatchQueue(env) },
   });
 }

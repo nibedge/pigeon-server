@@ -169,7 +169,7 @@ console.log("\n★ 换地址：旧地址回 410，创建者一天最多收到一
   check("★ 旧地址 → 410「地址已停用：请到 App 里复制新地址」", first.result.status === 410 && first.result.json?.message === "地址已停用：请到 App 里复制新地址", first.result.text);
   const notice = first.sent;
   check("★ 只提醒创建者一个人、静默", notice.length === 1 && notice[0].device === O.token && notice[0].payload.aps["interruption-level"] === "passive", JSON.stringify(notice.map((a) => a.device)));
-  check("提醒写明是哪个通道、从哪来", notice[0]?.payload.aps.alert.title === "旧地址还有人在用" && notice[0].payload.aps.alert.body.includes("「家庭群」") && notice[0].payload.aps.alert.body.includes("路径式推送，curl/8.4.0"), JSON.stringify(notice[0]?.payload.aps.alert));
+  check("提醒写明是哪个通道、从哪来", notice[0]?.payload.aps.alert.title === "旧地址还有人在用" && notice[0].payload.aps.alert.body.includes("「家庭群」") && notice[0].payload.aps.alert.body.includes("/{key} · curl/8.4.0"), JSON.stringify(notice[0]?.payload.aps.alert));
   check("提醒归到这个通道", notice[0]?.payload.channel_id === G.id);
   check("★ 提醒里没有旧地址本身", !JSON.stringify(notice[0]?.payload).includes(oldKey));
   const second = await capture(() => call(env, "GET", `/${oldKey}/x`));
@@ -180,7 +180,7 @@ console.log("\n★ 换地址：旧地址回 410，创建者一天最多收到一
   record.noticedAt -= 25 * 3600_000;
   env.PIGEON_KV.store.set(retiredKey, JSON.stringify(record));
   const nextDay = await capture(() => call(env, "POST", `/hook/${oldKey}/github`, { body: {}, headers: { "user-agent": "GitHub-Hookshot/abc" } }));
-  check("★ 过了一天再用：再提醒一次", nextDay.result.status === 410 && nextDay.sent.length === 1 && nextDay.sent[0].payload.aps.alert.body.includes("/hook 的 github 适配器，GitHub-Hookshot/abc"), JSON.stringify(nextDay.sent.map((a) => a.payload.aps.alert)));
+  check("★ 过了一天再用：再提醒一次", nextDay.result.status === 410 && nextDay.sent.length === 1 && nextDay.sent[0].payload.aps.alert.body.includes("/hook/{key}/github · GitHub-Hookshot/abc"), JSON.stringify(nextDay.sent.map((a) => a.payload.aps.alert)));
   const batch = await call(env, "POST", "/push", { body: { device_key: oldKey, body: "x" } });
   check("★ 批量里全是旧地址 → 410", batch.status === 410 && batch.json?.data?.[0]?.error === "地址已停用：请到 App 里复制新地址", batch.text);
   const mixed = await call(env, "POST", "/push", { body: { device_keys: [oldKey, G.key], body: "x" } });

@@ -3,8 +3,9 @@ main = "src/index.ts"
 compatibility_date = "2025-07-18"
 
 # 配了 [[routes]] 之后 wrangler 默认会关掉 workers.dev 子域。
-# 显式留着它当备用入口 —— .im 是马恩岛域名，国内访问不保险，
-# 多一条不依赖该域名的通路值这一行配置。
+# 显式留着这个别名（pigeon.{账号子域}.workers.dev）：.im 是马恩岛域名，多一条不依赖它的通路，排障时也能绕开主域名直连。
+# 它不是 App 和工具内置的备用入口（src/entrances.ts）：2026-09-27 实测大陆 DNS 污染 workers.dev，不少公司网络也整个封
+# *.workers.dev，主域名在国内连不上时帮不上忙。要不要拿它先顶上内置备用入口，见 README「备用入口」
 workers_dev = true
 
 # KV：存 channel:{key} → { deviceTokens, ... }
@@ -38,6 +39,16 @@ APNS_CATEGORY = "pigeonNotification"
 pattern = "nfo.im"
 custom_domain = true
 
+# 备用入口（见 src/entrances.ts、README「备用入口」）：同一个 Worker 再挂一个域名，主域名的 DNS、线路出问题时
+# App、命令行工具和自建加密中继自动换过来。只防域名和线路，不防整个服务停摆（两个域名后面是同一套 Cloudflare）。
+# 还没开通。域名填进代码之后就要一直续费、加注册商锁（旧版 App 会把账号凭据发往它，见 README）。
+# 开通时：域名先加进同一个 Cloudflare 账号，去掉下面三行的注释、把 backup.example 换成买好的域名，部署，
+# 实测 https://那个域名/info 能打开，再把它填进 src/entrances.ts、tools/pigeon.sh、tools/pigeon-send.mjs 和 App 里的同一个常量。
+# custom_domain 会自己建好 DNS 记录，不用手工加。apple-app-site-association 和通用链接只认主域名，邀请链接仍写主域名
+# [[routes]]
+# pattern = "backup.example"
+# custom_domain = true
+
 # 限流：Workers 自带的限流绑定，按调用方给的键（通道 id、IP、账号 id）在单个节点内计数。
 # 它是近似值、各节点独立 —— 用来挡住失控脚本和刷接口，不当作精确配额。
 # namespace_id 是账号内自己起的编号，只要彼此不同即可。
@@ -55,6 +66,22 @@ name = "RL_PUSH_HARD"
 type = "ratelimit"
 namespace_id = "1004"
 simple = { limit = 240, period = 60 }
+
+# 高频通道（创建者给自己的个人通道打开的 policy.burst，见 src/push.ts pushLimits、src/ratelimit.ts BURST_TIER）：
+# 每分钟约 300 条照常推；超过的这一分钟再放行 900 条（合计约 1200）静默送达，再多才回 429。
+# 和上面两个各数各的，键一样是 push:{通道 id}。没有这两个绑定的部署：开了高频的通道照普通通道的两档算。
+# 加了它们要重新部署才生效
+[[unsafe.bindings]]
+name = "RL_PUSH_BURST"
+type = "ratelimit"
+namespace_id = "1005"
+simple = { limit = 300, period = 60 }
+
+[[unsafe.bindings]]
+name = "RL_PUSH_BURST_HARD"
+type = "ratelimit"
+namespace_id = "1006"
+simple = { limit = 900, period = 60 }
 
 [[unsafe.bindings]]
 name = "RL_IP"
@@ -75,6 +102,25 @@ name = "RL_TOKEN"
 type = "ratelimit"
 namespace_id = "1040"
 simple = { limit = 1, period = 60 }
+
+# 批量推送的后台排队（Cloudflare Queues，见 src/batch.ts）：POST /push 超过 28 个 key、或者一批牵涉的人和设备太多时，
+# 最多 500 个 key 改为排队 —— 回 202 和批次编号，由下面的消费者（同一个 Worker 的 queue()）分段推，
+# 每个 key 的结果存 24 小时，GET /push/batch/{编号} 查。Queues 要 Workers 付费版。
+# 还没开通：下面几行注释着，没有 PUSH_QUEUE 绑定时一切照旧（超过 28 个回 400，说明一次最多 28 个）。开通时：
+#   1. 建队列，留存期设成一天：wrangler queues create pigeon-push --message-retention-period-secs 86400
+#      （控制台里是队列设置的 Message retention period。隐私政策写的是排队的消息最长暂存 24 小时，留存期不能比它长）
+#   2. 去掉下面两段的注释，部署。部署后 POST /push 带 29 个 key 应回 202
+# max_batch_size = 1：一次调用只推一段（约 28 个个人通道），一次调用的子请求和 KV 操作额度整份留给它。
+# 别配死信队列：死信里会留着推送内容，超出隐私政策写的范围
+# [[queues.producers]]
+# binding = "PUSH_QUEUE"
+# queue = "pigeon-push"
+#
+# [[queues.consumers]]
+# queue = "pigeon-push"
+# max_batch_size = 1
+# max_batch_timeout = 1
+# max_retries = 3
 
 # 日志：Workers Logs。APNs 拒收、cron 出错这类事只有日志里看得到
 [observability]

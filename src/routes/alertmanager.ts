@@ -11,7 +11,7 @@ import {
 import { explainFailures } from "../apns";
 import { contentRejection } from "../contentfilter";
 import { clearAck } from "../db";
-import { cancelRepeat, countPush, deliver, deliveryCost, scopedMessageId, withDefaults } from "../push";
+import { cancelRepeat, countPush, deliver, deliveryCost, scopedMessageId, withDefaults, withSource } from "../push";
 import { fail, ok, retryLater } from "../respond";
 import { limitToToken, senderOptions, senderRefusal, tokenIdScope, type SendToken } from "../tokens";
 import type { Account, Channel, Env, PushParams } from "../types";
@@ -57,13 +57,7 @@ async function loadSeen(env: Env, key: string): Promise<SeenAlerts | null> {
  * 没推出去的（额度用完、推送失败）不记：下次还算新的，照推
  */
 async function saveSeen(env: Env, key: string, before: SeenAlerts | null, plan: AlertPlan, pushed: Set<string>): Promise<void> {
-  const next: SeenAlerts = plan.truncated > 0 && before ? { ...before } : {};
-  for (const q of plan.quiet) next[q.fingerprint] = q.startsAt;
-  for (const m of plan.messages) {
-    if (m.status === "resolved") delete next[m.fingerprint];
-    else if (pushed.has(m.params.id)) next[m.fingerprint] = m.startsAt;
-  }
-  const entries = Object.entries(next).slice(-MAX_SEEN);
+  const entries = nextSeen(before, plan, pushed);
   const same = before !== null && entries.length === Object.keys(before).length && entries.every(([fp, at]) => before[fp] === at);
   try {
     if (entries.length === 0) {
@@ -77,6 +71,20 @@ async function saveSeen(env: Env, key: string, before: SeenAlerts | null, plan: 
   }
 }
 
+/**
+ * 推完之后这一组该记成的样子（规矩见 saveSeen）：[指纹, 触发时刻]，最多 MAX_SEEN 条。
+ * 服务端记进 KV，自建加密中继（relay/）记在它自己的数据目录里 —— 两边按同一套规矩认「推过、还在触发的」
+ */
+export function nextSeen(before: SeenAlerts | null, plan: AlertPlan, pushed: Set<string>): [string, number][] {
+  const next: SeenAlerts = plan.truncated > 0 && before ? { ...before } : {};
+  for (const q of plan.quiet) next[q.fingerprint] = q.startsAt;
+  for (const m of plan.messages) {
+    if (m.status === "resolved") delete next[m.fingerprint];
+    else if (pushed.has(m.params.id)) next[m.fingerprint] = m.startsAt;
+  }
+  return Object.entries(next).slice(-MAX_SEEN);
+}
+
 interface Sent {
   id: string;
   status: "firing" | "resolved";
@@ -84,6 +92,8 @@ interface Sent {
   error?: string;
   suppressed?: true;
   repeat?: { every: number; until: number; id: string };
+  /** 通道这一分钟超过了照常响的额度：这条静默送达（同路径式，见 push.ts pushGate） */
+  throttled?: "quiet";
 }
 
 /**
@@ -94,7 +104,8 @@ interface Sent {
  * 通道每分钟的额度按条算：入口已经扣了一条，从第二条起每条再扣一次，扣不动就停下，剩下的在响应里说明。
  * 一次推不完的（条数、子请求预算）并成一条「另有 N 条」。
  * 用发送令牌推的（见 tokens.ts）：每条都按令牌的级别上限收一收，payload 带上令牌名 from；
- * 令牌自己的每分钟条数也按条算（入口扣了第一条），原先一次请求推十条只占令牌一个名额
+ * 令牌自己的每分钟条数也按条算（入口扣了第一条），原先一次请求推十条只占令牌一个名额。
+ * 没用令牌的，from 是来源名「Alertmanager」，App 显示「来自：Alertmanager」（见 push.ts withSource）
  */
 export async function deliverAlertGroup(
   env: Env,
@@ -104,6 +115,8 @@ export async function deliverAlertGroup(
   token?: SendToken,
   /** 入口那一条已经超过了每分钟的软上限（见 push.ts pushGate）：第一条静默送达 */
   firstQuiet = false,
+  /** 来源名（适配器的 source） */
+  source?: string,
 ): Promise<Response> {
   const key = seenKey(channel.id, await groupDigestOf(body));
   const seen = await loadSeen(env, key);
@@ -137,7 +150,7 @@ export async function deliverAlertGroup(
     // 超过软上限的照推、静默送达；超过硬上限才停下（见 push.ts countPush）
     let quiet = index === 0 && firstQuiet;
     if (index > 0) {
-      const gate = await countPush(env, channel.id);
+      const gate = await countPush(env, channel);
       if (gate === "hard") {
         throttledBy = "channel";
         return false;
@@ -152,7 +165,10 @@ export async function deliverAlertGroup(
       refused.add(params.id);
       return true;
     }
-    const report = await deliver(env, channel, recipients, merged, { ...senderOptions(token, channel), ...(quiet ? { throttled: true } : {}) });
+    const report = await deliver(env, channel, recipients, merged, {
+      ...withSource(senderOptions(token, channel), source),
+      ...(quiet ? { throttled: true } : {}),
+    });
     devices = Math.max(devices, report.results.length);
     for (const w of [...limited.warnings, ...(report.warnings ?? [])]) if (!warnings.includes(w)) warnings.push(w);
     const entry: Sent = { id: params.id, status, delivered: report.delivered };
@@ -165,6 +181,7 @@ export async function deliverAlertGroup(
       entry.error = failure.message;
     }
     if (report.repeat) entry.repeat = report.repeat;
+    if (report.throttled) entry.throttled = report.throttled;
     sent.push(entry);
     return true;
   };

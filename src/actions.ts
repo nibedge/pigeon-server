@@ -1,4 +1,5 @@
 import { timingSafeEqual } from "./db";
+import { OFFICIAL_BACKUP_HOST } from "./entrances";
 import type { Channel, Env, PushParams } from "./types";
 
 /**
@@ -69,10 +70,11 @@ const PRIVATE_SUFFIXES = [
   ".home.arpa", ".test", ".invalid", ".example", ".onion",
 ];
 
-/** Pigeon 自己的地址：按钮和回调不能指回来 —— 服务端请求自己，一圈下来谁也说不清是哪条推送触发的 */
-const OWN_HOSTS = ["nfo.im"];
+/** Pigeon 自己的地址：按钮和回调不能指回来 —— 服务端请求自己，一圈下来谁也说不清是哪条推送触发的。
+ * 官方服务开通了备用入口（见 entrances.ts）的话，它也是自己 */
+const OWN_HOSTS = ["nfo.im", ...(OFFICIAL_BACKUP_HOST ? [OFFICIAL_BACKUP_HOST] : [])];
 /**
- * workers.dev 上的备用入口（wrangler.toml 的 workers_dev = true）：pigeon.{账号子域}.workers.dev。
+ * workers.dev 上的别名（wrangler.toml 的 workers_dev = true；不是 entrances.ts 里内置的备用入口）：pigeon.{账号子域}.workers.dev。
  * 从 nfo.im 推来的按钮指向它，推送时的 ownHost 是 nfo.im，认不出来。别人部署在 workers.dev 上的服务照收
  */
 const OWN_WORKERS_DEV = /^pigeon\.[a-z0-9-]+\.workers\.dev$/;

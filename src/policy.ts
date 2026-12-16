@@ -182,6 +182,12 @@ export interface ChannelPolicy {
   dedupeWindow?: number;
   /** 只接受端到端加密的消息。防的是「某个脚本忘了加密，明文就这么推出去了」 */
   e2eOnly?: boolean;
+  /**
+   * 高频通道：每分钟按高频那一档算（见 ratelimit.ts BURST_TIER）。只有个人通道能开，群组里不算数（见 push.ts pushLimits）。
+   * 只存 true。保留、关掉看原始请求体里有没有 burst 这个键（见 routes/account.ts handleUpdateChannel）：
+   * 1.1 (155) 的 App 整份交策略时不带它，不能因此被关掉
+   */
+  burst?: boolean;
 }
 
 export function parsePolicy(raw: unknown): ChannelPolicy {
@@ -198,7 +204,30 @@ export function parsePolicy(raw: unknown): ChannelPolicy {
   }
   // 只认严格的 true：这个开关一旦误开，所有明文推送都会被拒，不能被 "false" 这类字符串蒙混打开
   if (value.e2eOnly === true) policy.e2eOnly = true;
+  // 同样只认严格的 true。这里看不出「没写」和「写了 false」的分别 —— 关掉高频由 handleUpdateChannel 看原始请求体决定
+  if (value.burst === true) policy.burst = true;
   return policy;
+}
+
+/**
+ * 请求体的 policy 里对高频开关说了什么：true 打开，false 关掉，没写（或者不是布尔）是 undefined —— 留着原来的。
+ * 不是布尔的一律当没写：写坏的客户端既不该悄悄打开，也不该悄悄关掉
+ */
+export function requestedBurst(rawPolicy: unknown): boolean | undefined {
+  if (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy)) return undefined;
+  const burst = (rawPolicy as Record<string, unknown>).burst;
+  return typeof burst === "boolean" ? burst : undefined;
+}
+
+/**
+ * PATCH 通道的整个请求体对高频开关说了什么（同 requestedBurst 的三种结果）。可以写在两处：
+ * - 顶层的 burst：只拨这个开关，免打扰、去重、「只接受加密消息」原样留着。App 这么交 —— 不用连整份策略一起交，
+ *   也就不会拿手里旧的快照把别处刚存的设置冲回去
+ * - policy.burst：整份替换策略时顺带
+ * 两处都写了以顶层为准
+ */
+export function requestedBurstSwitch(body: Record<string, unknown>): boolean | undefined {
+  return typeof body.burst === "boolean" ? body.burst : requestedBurst(body.policy);
 }
 
 /** 这些字段是消息内容本身，只收加密的通道里一个都不能以明文出现（它们本该加密进密文） */
@@ -220,7 +249,7 @@ const PLAINTEXT_FIELDS: [keyof PushParams, string][] = [
  */
 export function plaintextNotes(channel: Pick<Channel, "policy">, own: PushParams): string[] {
   if (!channel.policy?.e2eOnly || !own.ciphertext) return [];
-  return (["image", "icon"] as const)
+  return (["image", "images", "icon"] as const)
     .filter((field) => own[field])
     .map((field) => `这个通道只收加密消息，${field} 却是明文：服务器看得到这个地址。新版 App 支持把它一起加密进密文`);
 }

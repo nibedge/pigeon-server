@@ -11,6 +11,7 @@ import { auditRoute, type SecurityContext, type SecurityServices } from "../../s
 import type { Env } from "../../src/types";
 import { SqliteKV, EntityLocks } from "./kv-sqlite";
 import { LocalRateLimiter } from "./limits";
+import { BURST_TIER, NORMAL_TIER } from "../../src/ratelimit";
 import { Scheduler } from "./scheduler";
 import { createApnsTransport } from "./apns-http2";
 import { createSafeFetch, canonicalIp } from "./safe-fetch";
@@ -77,8 +78,12 @@ export function createRuntime(config: RuntimeConfig, options: { security?: Secur
     APNS_TOPIC: config.apnsTopic, GIT_COMMIT: config.gitCommit, DEPLOYMENT_REGION: "mainland", PUBLIC_ORIGIN: config.publicOrigin,
     APNS_FETCH: transport.fetch,
     OUTBOUND_FETCH: createSafeFetch({ forbiddenAddresses: config.forbiddenAddresses, forbiddenHosts: [new URL(config.publicOrigin).hostname, "nfo.im"] }),
-    // RL_PUSH_HARD: pushes 61-300 in a minute are delivered silently instead of rejected (same tiers as wrangler.toml, src/push.ts countPush)
-    RL_PUSH: new LocalRateLimiter(60), RL_PUSH_HARD: new LocalRateLimiter(240), RL_IP: new LocalRateLimiter(30), RL_ACCOUNT: new LocalRateLimiter(20), RL_TOKEN: new LocalRateLimiter(1), SECURITY: security,
+    // Same two tiers as wrangler.toml (src/ratelimit.ts NORMAL_TIER / BURST_TIER, src/push.ts countPush): the first `ring`
+    // pushes a minute alert normally, the rest up to `max` are delivered silently, beyond that 429. Each *_HARD limiter only
+    // counts pushes past `ring`, so it holds max - ring. High-volume (personal channels with policy.burst) counts separately.
+    RL_PUSH: new LocalRateLimiter(NORMAL_TIER.ring), RL_PUSH_HARD: new LocalRateLimiter(NORMAL_TIER.max - NORMAL_TIER.ring),
+    RL_PUSH_BURST: new LocalRateLimiter(BURST_TIER.ring), RL_PUSH_BURST_HARD: new LocalRateLimiter(BURST_TIER.max - BURST_TIER.ring),
+    RL_IP: new LocalRateLimiter(30), RL_ACCOUNT: new LocalRateLimiter(20), RL_TOKEN: new LocalRateLimiter(1), SECURITY: security,
     WITH_MUTATION_LOCK: (key, work) => locks.run(key, work),
   };
   const cronContext = (): SecurityContext => ({ requestId: randomUUID(), startedAt: Date.now(), sourceIp: null, sourcePort: null, sourceProvenance: "scheduled", sourcePortUnavailableReason: "not_network_request", destination: config.publicOrigin, method: "SCHEDULED", route: "/scheduled" });

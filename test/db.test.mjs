@@ -1116,7 +1116,8 @@ console.log("\n★ 群图片开关：只收已知通道、布尔值");
   check("整份提交里给了 images → 换成给的", JSON.stringify(sanitizePrefs(replacePrefs(stored, { images: { chanAAAA1: false } }), ids, now).images) === '{"chanAAAA1":false}');
   check("提交的是坏数据：老 App 认识的项清空（原有行为），images 仍保留", JSON.stringify(sanitizePrefs(replacePrefs(stored, "junk"), ids, now)) === '{"images":{"chanBBBB2":true}}');
   check("原来就没有 images：不凭空多出来", !("images" in replacePrefs({ pins: ["chanAAAA1"] }, { pins: [] })));
-  check("整份替换保留的只有老 App 不认识的项（图片开关、紧急授权、最低级别）", JSON.stringify(PREFS_KEPT_ON_REPLACE) === '["images","critical","minLevel"]' && !("pins" in replacePrefs(stored, {})));
+  check("整份替换保留的只有老 App 不认识的项（图片开关、紧急授权、最低级别、分组设置、按级别的铃声）",
+    JSON.stringify(PREFS_KEPT_ON_REPLACE) === '["images","critical","minLevel","groups","levelSounds","channelSoundsFirst"]' && !("pins" in replacePrefs(stored, {})));
   check("不改动传进来的对象", JSON.stringify(stored) === '{"pins":["chanAAAA1"],"images":{"chanBBBB2":true}}');
 
   const acct = { prefs: { images: { chanAAAA1: false, chanBBBB2: true } } };
@@ -1162,12 +1163,22 @@ console.log("\n★ 偏好按项合并（prefs_patch）");
   check("未知偏好项：合并进来也被清洗掉", !("junk" in clean(current, { junk: { a: 1 } })));
 
   // 每个表类偏好都逐条合并 —— 新加一类表却忘了登记，这里就会发现
-  const samples = { mutes: 0, folderOf: "fold0001", sounds: "alert_siren.caf", aliases: "备注", images: true, critical: true, minLevel: "timeSensitive" };
-  check("表类偏好名单：mutes、folderOf、sounds、aliases、images、critical、minLevel", JSON.stringify([...TABLE_PREFS].sort()) === JSON.stringify(Object.keys(samples).sort()), JSON.stringify(TABLE_PREFS));
+  const samples = {
+    mutes: 0, folderOf: "fold0001", sounds: "alert_siren.caf", aliases: "备注", images: true, critical: true, minLevel: "timeSensitive",
+    groups: { mute: 0 }, levelSounds: "alert_siren.caf",
+  };
+  // 条目的键：分组设置是「通道 id:摘要」，按级别的铃声是级别名，其余是通道 id
+  const entryIds = {
+    groups: [`chanAAAA1:${"a".repeat(32)}`, `chanBBBB2:${"b".repeat(32)}`],
+    levelSounds: ["timeSensitive", "critical"],
+  };
+  check("表类偏好名单：mutes、folderOf、sounds、aliases、images、critical、minLevel、groups、levelSounds", JSON.stringify([...TABLE_PREFS].sort()) === JSON.stringify(Object.keys(samples).sort()), JSON.stringify(TABLE_PREFS));
   for (const key of TABLE_PREFS) {
-    const base = { folders: [{ id: "fold0001", name: "工作" }], [key]: { chanAAAA1: samples[key] } };
-    const out = clean(base, { [key]: { chanBBBB2: samples[key] } });
-    check(`${key}：别的条目在，新条目也在`, out[key]?.chanAAAA1 === samples[key] && out[key]?.chanBBBB2 === samples[key], JSON.stringify(out[key]));
+    const [first, second] = entryIds[key] ?? ["chanAAAA1", "chanBBBB2"];
+    const base = { folders: [{ id: "fold0001", name: "工作" }], [key]: { [first]: samples[key] } };
+    const out = clean(base, { [key]: { [second]: samples[key] } });
+    const same = (value) => JSON.stringify(value) === JSON.stringify(samples[key]);
+    check(`${key}：别的条目在，新条目也在`, same(out[key]?.[first]) && same(out[key]?.[second]), JSON.stringify(out[key]));
   }
 
   // 两台设备各自手里是旧快照，各改一项：两项都要留下
@@ -1176,6 +1187,87 @@ console.log("\n★ 偏好按项合并（prefs_patch）");
   stored = clean(stored, { pins: ["chanAAAA1", "chanCCCC3"] }); // iPad：多置顶一个 C
   stored = clean(stored, { aliases: { chanCCCC3: "机房" } });    // iPhone：给 C 起备注
   check("★ 两台设备交替改：置顶、免打扰、备注名都在", JSON.stringify(stored.pins) === '["chanAAAA1","chanCCCC3"]' && stored.mutes?.chanBBBB2 === 0 && stored.aliases?.chanCCCC3 === "机房", JSON.stringify(stored));
+}
+
+console.log("\n★ 分组设置（prefs.groups）与按级别的铃声：只收合格的，按条目合并，老版 App 整份提交时留着");
+{
+  const now = 1_800_000_000_000;
+  const ids = ["chanAAAA1", "chanBBBB2", "chanAAAA12"];
+  const digest = (c) => c.repeat(32);
+  const kA = `chanAAAA1:${digest("a")}`;
+  const kA2 = `chanAAAA1:${digest("c")}`;
+  const kB = `chanBBBB2:${digest("b")}`;
+  const p = sanitizePrefs({
+    groups: {
+      [kA]: { mute: now + 3600_000.7, sound: "alert_siren.caf", quiet: true },
+      [kA2]: { mute: 0 },
+      [kB]: { mute: now - 1 },
+      [`ghostchan1:${digest("a")}`]: { quiet: true },
+      [`chanAAAA1:${"A".repeat(32)}`]: { quiet: true },
+      [`chanAAAA1:${digest("a").slice(1)}`]: { quiet: true },
+      chanAAAA1: { quiet: true },
+      [`chanBBBB2:${digest("e")}`]: { mute: "soon", quiet: 1, sound: "../x.caf" },
+      [`chanBBBB2:${digest("f")}`]: null,
+      [`chanBBBB2:${digest("0")}`]: 5,
+      [`chanBBBB2:${digest("1")}`]: { mute: now + 3600_000, quiet: "true", sound: "evil.sh" },
+    },
+  }, ids, now);
+  const keys = Object.keys(p.groups ?? {});
+  check("★ 合格的留下：免打扰截止取整、铃声、只静默送达", JSON.stringify(p.groups?.[kA]) === JSON.stringify({ mute: now + 3600_000, sound: "alert_siren.caf", quiet: true }), JSON.stringify(p.groups));
+  check("0 = 一直免打扰", p.groups?.[kA2]?.mute === 0);
+  check("★ 免打扰过期了、又没别的：整条丢掉", !keys.includes(kB));
+  check("★ 不认识的通道、摘要大写或少一位、没有摘要的键：丢掉", keys.every((k) => /^chan(AAAA1|BBBB2):[0-9a-f]{32}$/.test(k)) && keys.length === 3, keys.join(" "));
+  check("★ 每项都不合格、整条是 null 或数字：只丢这一条，不连累别的", ![`chanBBBB2:${digest("e")}`, `chanBBBB2:${digest("f")}`, `chanBBBB2:${digest("0")}`].some((k) => keys.includes(k)));
+  check("一条里不合格的那几项丢掉（quiet 只认 true、铃声名同逐通道的校验），合格的留着", JSON.stringify(p.groups?.[`chanBBBB2:${digest("1")}`]) === JSON.stringify({ mute: now + 3600_000 }));
+  check("超过一年的免打扰夹到一年以内", sanitizePrefs({ groups: { [kA]: { mute: now + 10 * 365 * 86400_000 } } }, ids, now).groups?.[kA]?.mute === now + 366 * 86400_000);
+  check("全都不合格 → 不产生字段", !("groups" in sanitizePrefs({ groups: { [kB]: { mute: now - 1 } } }, ids, now)));
+  check("是数组 → 不产生字段", !("groups" in sanitizePrefs({ groups: [{ quiet: true }] }, ids, now)));
+  const evil = sanitizePrefs(JSON.parse('{"groups": {"__proto__": {"quiet": true}}, "levelSounds": {"__proto__": "x.caf"}}'), ids, now);
+  check("★ __proto__ 不当键、不改原型", !("groups" in evil) && !("levelSounds" in evil) && Object.getPrototypeOf(evil) === Object.prototype);
+  const entries = (n, from = 0) => Array.from({ length: n }, (_, i) => [`chanAAAA1:${(from + i).toString(16).padStart(32, "0")}`, { quiet: true }]);
+  check("★ 最多 200 条", Object.keys(sanitizePrefs({ groups: Object.fromEntries(entries(250)) }, ids, now).groups).length === 200);
+  const withExpired = Object.fromEntries([...entries(50).map(([k]) => [k, { mute: now - 1 }]), ...entries(200, 50)]);
+  check("★ 过期的免打扰不算条数（和 App 的上限一样算）", Object.keys(sanitizePrefs({ groups: withExpired }, ids, now).groups).length === 200
+    && !(entries(1)[0][0] in sanitizePrefs({ groups: withExpired }, ids, now).groups));
+
+  const ls = sanitizePrefs({ levelSounds: { timeSensitive: "alert_radar.caf", critical: "alert_siren.caf", active: "x.caf", timesensitive: "y.caf" } }, ids, now);
+  check("★ 按级别的铃声：只认 timeSensitive、critical 两档的原样写法", JSON.stringify(ls.levelSounds) === '{"timeSensitive":"alert_radar.caf","critical":"alert_siren.caf"}', JSON.stringify(ls.levelSounds));
+  check("文件名照逐通道的铃声校验", !("levelSounds" in sanitizePrefs({ levelSounds: { critical: "../x.caf" } }, ids, now)));
+  check("channelSoundsFirst 只存 true", sanitizePrefs({ channelSoundsFirst: true }, ids, now).channelSoundsFirst === true
+    && !("channelSoundsFirst" in sanitizePrefs({ channelSoundsFirst: false }, ids, now)) && !("channelSoundsFirst" in sanitizePrefs({ channelSoundsFirst: "true" }, ids, now)));
+  check("★ 老客户端不带这三项 → 不产生字段", ["groups", "levelSounds", "channelSoundsFirst"].every((k) => !(k in sanitizePrefs({ pins: ["chanAAAA1"] }, ids, now))));
+
+  // 按条目合并（1.1 起的 App 用 prefs_patch）
+  const clean = (current, patch) => sanitizePrefs(patchPrefs(current, patch), ids, now);
+  let stored = clean({}, { groups: { [kA]: { mute: 0, sound: "alert_siren.caf" } } });
+  stored = clean(stored, { groups: { [kB]: { quiet: true } } });
+  check("★ 两台设备各设一个分组：两条都在", Boolean(stored.groups?.[kA]) && stored.groups?.[kB]?.quiet === true, JSON.stringify(stored.groups));
+  stored = clean(stored, { groups: { [kA]: { quiet: true } } });
+  check("★ 同一个分组整条替换，后到的为准", JSON.stringify(stored.groups?.[kA]) === '{"quiet":true}', JSON.stringify(stored.groups?.[kA]));
+  stored = clean(stored, { groups: { [kA]: null } });
+  check("条目 null → 只删这一条", !(kA in stored.groups) && kB in stored.groups);
+  stored = clean(stored, { levelSounds: { timeSensitive: "alert_radar.caf" } });
+  stored = clean(stored, { levelSounds: { critical: "alert_siren.caf" } });
+  check("★ 先设时效性、再设紧急：两条都在", JSON.stringify(stored.levelSounds) === '{"timeSensitive":"alert_radar.caf","critical":"alert_siren.caf"}', JSON.stringify(stored.levelSounds));
+  stored = clean(stored, { channelSoundsFirst: true });
+  check("开了「通道铃声优先」", stored.channelSoundsFirst === true);
+  stored = clean(stored, { channelSoundsFirst: null });
+  check("关掉：顶层 null 删掉", !("channelSoundsFirst" in stored) && kB in stored.groups && stored.levelSounds?.critical === "alert_siren.caf");
+
+  // 1.0 (15) 交整份偏好、不带这三项：别的设备设的原样留着
+  const full = { pins: ["chanAAAA1"], groups: { [kA]: { quiet: true } }, levelSounds: { critical: "alert_siren.caf" }, channelSoundsFirst: true };
+  const legacy = sanitizePrefs(replacePrefs(full, { pins: ["chanBBBB2"] }), ids, now);
+  check("★ 老版 App 整份提交：分组设置、按级别的铃声、通道铃声优先都还在",
+    legacy.groups?.[kA]?.quiet === true && legacy.levelSounds?.critical === "alert_siren.caf" && legacy.channelSoundsFirst === true && JSON.stringify(legacy.pins) === '["chanBBBB2"]', JSON.stringify(legacy));
+
+  // 退出、删掉通道：它的分组设置一起删
+  const kLonger = `chanAAAA12:${digest("d")}`;
+  const acct = { prefs: { groups: { [kA]: { quiet: true }, [kA2]: { mute: 0 }, [kB]: { quiet: true }, [kLonger]: { quiet: true } } } };
+  forgetChannel(acct, "chanAAAA1");
+  check("★ 忘掉通道：这个通道的分组设置都删掉，别的通道（包括 id 以它开头的）不动", JSON.stringify(Object.keys(acct.prefs.groups).sort()) === JSON.stringify([kB, kLonger].sort()), JSON.stringify(acct.prefs.groups));
+  forgetChannel(acct, "chanBBBB2");
+  forgetChannel(acct, "chanAAAA12");
+  check("删光了不留空表", !("groups" in acct.prefs));
 }
 
 console.log("\n★ 移除设备的墓碑：拦住静默重新登记，本人要回来时放行");

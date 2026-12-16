@@ -6,6 +6,7 @@
  * KV 放内存里，APNs 换成截获请求的假 fetch。
  */
 import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
+import { locProblems } from "./serverloc.mjs";
 import {
   ackSignature,
   ackSigValid,
@@ -36,6 +37,7 @@ import {
   handleJoinInvite,
   handleReport,
   handleUpdateAccount,
+  handleUpdateChannel,
 } from "../.test-build/s3/routes/account.mjs";
 
 let failures = 0;
@@ -250,6 +252,16 @@ console.log("\n★ 有人加入：通知群主");
   check("加入 → 200", joined.status === 200 && joined.json.data.result === "joined");
   check("★ 只推给群主一个人", sent.length === 1 && sent[0].url.endsWith(O.token), JSON.stringify(sent.map((s) => s.url)));
   check("★ 标题是群名，正文「{名字} 加入了群组」", notice.aps.alert.title === "家里" && notice.aps.alert.body === `成员·${M.id.slice(-4)} 加入了群组`, JSON.stringify(notice.aps.alert));
+  check("★ 正文带键（群主的 App 按自己的语言显示）；没起名字的：「成员」写进键里跟着翻译，参数只放 id 后四位；标题是群名，不带键",
+    notice.aps.alert["loc-key"] === "成员·%@ 加入了群组" && JSON.stringify(notice.aps.alert["loc-args"]) === JSON.stringify([M.id.slice(-4)]) &&
+    notice.aps.alert["title-loc-key"] === undefined && locProblems(notice).length === 0, JSON.stringify([notice.aps.alert, locProblems(notice)]));
+  const N = await newAccount(env, "r", "赵六");
+  const code2 = (await json(await handleCreateInvite(req("POST", `/account/${O.id}/channels/${gid}/invites`, { secret: O.secret }), env, O.id, gid))).json.data.code;
+  const beforeNamed = apns.length;
+  await handleJoinInvite(req("POST", `/account/${N.id}/invites/${code2}`, { secret: N.secret }), env, N.id, code2);
+  const named = apns.slice(beforeNamed)[0]?.payload ?? { aps: { alert: {} } };
+  check("★ 起了名字的：名字当参数", named.aps.alert.body === "赵六 加入了群组" && named.aps.alert["loc-key"] === "%@ 加入了群组" &&
+    JSON.stringify(named.aps.alert["loc-args"]) === '["赵六"]' && locProblems(named).length === 0, JSON.stringify([named.aps.alert, locProblems(named)]));
   check("★ passive：不响、不亮屏", notice.aps["interruption-level"] === "passive" && notice.aps.sound === undefined);
   check("带 channel_id、sent_at，按普通消息归档", notice.channel_id === gid && typeof notice.sent_at === "number" && notice.isarchive === undefined);
   check("不带「我来处理」：用普通 category", notice.aps.category === "pigeonNotification");
@@ -424,6 +436,101 @@ console.log("\n★ 条款确认记在账号上，只记第一次");
   await new Promise((r) => setTimeout(r, 5));
   await handleAddChannel(req("POST", `/account/${A.id}/channels`, { secret: A.secret, body: { name: "群2", group: true, accept_terms: true } }), env, A.id);
   check("再同意一次不改时刻", (await view()).terms_accepted_at === first);
+}
+
+// ── 高频通道 ────────────────────────────────────────────────────────
+
+console.log("\n★ 高频通道：只有个人通道能开；请求里没写 burst 就留着，写 false 才关");
+{
+  // 部署里有高频的限流绑定才存得下（没有的见下一节）
+  const env = makeEnv({ RL_PUSH_BURST: { limit: async () => ({ success: true }) } });
+  const A = await newAccount(env, "h");
+  const made = await json(await handleAddChannel(req("POST", `/account/${A.id}/channels`, { secret: A.secret, body: { name: "短信转发" } }), env, A.id));
+  const cid = made.json.data.channel.id;
+  const patch = async (body) => json(await handleUpdateChannel(req("PATCH", `/account/${A.id}/channels/${cid}`, { secret: A.secret, body }), env, A.id, cid));
+  const stored = () => JSON.parse(env.PIGEON_KV.store.get(`chan:${cid}`));
+  const viewOf = (r) => r.json.data.channels.find((c) => c.id === cid);
+
+  const on = await patch({ policy: { burst: true } });
+  check("★ 个人通道打开 → 200，通道视图里 policy.burst 为 true", on.status === 200 && viewOf(on)?.policy?.burst === true, JSON.stringify(on.json));
+  const quiet = { start: "23:00", end: "08:00", timezone: "Asia/Shanghai" };
+  const old = await patch({ policy: { quietHours: quiet, dedupeWindow: 300 } });
+  check("★ 1.1 (155) 那样整份交策略、不带 burst：免打扰和去重换上了，高频开关留着", viewOf(old)?.policy?.burst === true && viewOf(old)?.policy?.dedupeWindow === 300 && viewOf(old)?.policy?.quietHours?.start === "23:00", JSON.stringify(viewOf(old)?.policy));
+  await patch({ policy: {} });
+  check("★ 交一份空策略（App 关掉全部免打扰、去重时）：其余清空，高频留着", stored().policy?.burst === true && stored().policy?.quietHours === undefined, JSON.stringify(stored().policy));
+  await patch({ policy: null });
+  check("传 null 清空策略也不碰高频开关", stored().policy?.burst === true, JSON.stringify(stored().policy));
+  await patch({ name: "改个名" });
+  check("不带 policy 的请求不碰它", stored().policy?.burst === true);
+  await patch({ policy: { burst: "false" } });
+  check("不是布尔的 burst 当没写：留着", stored().policy?.burst === true);
+  const off = await patch({ policy: { burst: false } });
+  check("★ 写了 burst: false → 关掉（parsePolicy 只认 true，不能把 false 当成没写）", off.status === 200 && viewOf(off)?.policy?.burst === undefined && stored().policy === undefined, JSON.stringify(stored().policy));
+  await patch({ policy: { burst: true, e2eOnly: true } });
+  check("和别的策略一起开", stored().policy?.burst === true && stored().policy?.e2eOnly === true);
+
+  const promoted = await patch({ group: true });
+  check("★ 设成群组：留着的高频开关一并去掉（成员都退出后也不会悄悄生效）", promoted.status === 200 && stored().group === true && stored().policy?.burst === undefined && stored().policy?.e2eOnly === true, JSON.stringify(stored()));
+  const refused = await patch({ policy: { burst: true, e2eOnly: true } });
+  check("★ 群组打开 → 400，reason 是 burst_personal_only，什么都没存", refused.status === 400 && refused.json.data?.reason === "burst_personal_only" && stored().policy?.burst === undefined, JSON.stringify(refused.json));
+  check("说清楚为什么", (refused.json.message ?? "").includes("个人通道"), refused.json.message);
+  check("群组关掉照样可以（什么都不拦）", (await patch({ policy: { burst: false, e2eOnly: true } })).status === 200);
+
+  const B = await newAccount(env, "k");
+  const mine = await json(await handleAddChannel(req("POST", `/account/${B.id}/channels`, { secret: B.secret, body: { name: "个人" } }), env, B.id));
+  const bid = mine.json.data.channel.id;
+  const both = await json(await handleUpdateChannel(req("PATCH", `/account/${B.id}/channels/${bid}`, { secret: B.secret, body: { group: true, policy: { burst: true } } }), env, B.id, bid));
+  const after = JSON.parse(env.PIGEON_KV.store.get(`chan:${bid}`));
+  check("★ 同一个请求里一边设成群组、一边打开：整个拒掉，也没变成群", both.status === 400 && after.group === undefined && after.policy === undefined, JSON.stringify(after));
+
+  const { O, gid } = await makeGroup(env);
+  const grp = await json(await handleUpdateChannel(req("PATCH", `/account/${O.id}/channels/${gid}`, { secret: O.secret, body: { policy: { burst: true } } }), env, O.id, gid));
+  check("★ 有成员的群 → 400", grp.status === 400 && grp.json.data?.reason === "burst_personal_only", JSON.stringify(grp.json));
+  const grpTop = await json(await handleUpdateChannel(req("PATCH", `/account/${O.id}/channels/${gid}`, { secret: O.secret, body: { burst: true } }), env, O.id, gid));
+  check("★ 顶层的 burst: true 在群里一样 → 400", grpTop.status === 400 && grpTop.json.data?.reason === "burst_personal_only", JSON.stringify(grpTop.json));
+}
+
+console.log("\n★ 高频通道：顶层的 burst 只拨开关，别的策略一项不动（App 这么交，不会拿旧快照把刚存的设置冲回去）");
+{
+  const env = makeEnv({ RL_PUSH_BURST: { limit: async () => ({ success: true }) } });
+  const A = await newAccount(env, "t");
+  const made = await json(await handleAddChannel(req("POST", `/account/${A.id}/channels`, { secret: A.secret, body: { name: "短信转发" } }), env, A.id));
+  const cid = made.json.data.channel.id;
+  const patch = async (body) => json(await handleUpdateChannel(req("PATCH", `/account/${A.id}/channels/${cid}`, { secret: A.secret, body }), env, A.id, cid));
+  const stored = () => JSON.parse(env.PIGEON_KV.store.get(`chan:${cid}`));
+  const viewOf = (r) => r.json.data.channels.find((c) => c.id === cid);
+
+  const quiet = { start: "23:00", end: "08:00", timezone: "Asia/Shanghai" };
+  await patch({ policy: { quietHours: quiet, dedupeWindow: 300, e2eOnly: true } });
+  const on = await patch({ burst: true });
+  check("★ 只交 { burst: true }：打开，免打扰、去重、只收加密原样留着", on.status === 200 && viewOf(on)?.policy?.burst === true &&
+    stored().policy?.e2eOnly === true && stored().policy?.dedupeWindow === 300 && stored().policy?.quietHours?.start === "23:00", JSON.stringify(stored().policy));
+  const off = await patch({ burst: false });
+  check("★ 只交 { burst: false }：关掉，别的照旧", off.status === 200 && viewOf(off)?.policy?.burst === undefined && stored().policy?.e2eOnly === true && stored().policy?.dedupeWindow === 300, JSON.stringify(stored().policy));
+  await patch({ burst: "true" });
+  check("顶层不是布尔的当没写", stored().policy?.burst === undefined);
+  await patch({ policy: {} });
+  await patch({ burst: true });
+  check("策略原本是空的：只剩 burst 一项", JSON.stringify(stored().policy) === '{"burst":true}', JSON.stringify(stored().policy));
+  await patch({ burst: false });
+  check("再关掉：策略整个清空（不留一个空对象）", stored().policy === undefined, JSON.stringify(stored()));
+  await patch({ burst: true, policy: { dedupeWindow: 60, burst: false } });
+  check("顶层和 policy 里都写了：以顶层为准，policy 照整份替换", stored().policy?.burst === true && stored().policy?.dedupeWindow === 60, JSON.stringify(stored().policy));
+}
+
+console.log("\n★ 高频通道：部署里没有高频的限流绑定时不存（开了也按普通算，存下了 App 就会说错数）");
+{
+  const env = makeEnv();
+  const A = await newAccount(env, "n");
+  const made = await json(await handleAddChannel(req("POST", `/account/${A.id}/channels`, { secret: A.secret, body: { name: "短信转发" } }), env, A.id));
+  const cid = made.json.data.channel.id;
+  const patch = async (body) => json(await handleUpdateChannel(req("PATCH", `/account/${A.id}/channels/${cid}`, { secret: A.secret, body }), env, A.id, cid));
+  const stored = () => JSON.parse(env.PIGEON_KV.store.get(`chan:${cid}`));
+  const viewOf = (r) => r.json.data.channels.find((c) => c.id === cid);
+  const on = await patch({ burst: true });
+  check("★ 照常 200，回去的通道视图里没有 burst（App 说「服务器暂不支持高频通道」）", on.status === 200 && viewOf(on)?.policy?.burst === undefined && stored().policy === undefined, JSON.stringify(viewOf(on)));
+  const withPolicy = await patch({ policy: { dedupeWindow: 60, burst: true } });
+  check("写在 policy 里也一样：别的照存，burst 不存", withPolicy.status === 200 && stored().policy?.dedupeWindow === 60 && stored().policy?.burst === undefined, JSON.stringify(stored().policy));
 }
 
 console.log(failures === 0 ? "\n全部通过\n" : `\n${failures} 项失败\n`);

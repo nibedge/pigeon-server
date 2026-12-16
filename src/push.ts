@@ -22,19 +22,22 @@ import { prepareInteraction } from "./actions";
 import { initReceipt, onRepeatExpired } from "./receipts";
 import { liveAfterDelivery, liveCost, liveOnAck, liveOnRetract, liveRequested, type LiveReport } from "./live";
 import { catchUpDevices, missedCost, runMissedClears, storeMissed, tombstoneMissed, type MissedRetry, type MissedTarget } from "./missed";
+import { wristCost, wristsAfterDelivery, wristsAfterRetraction } from "./wrist";
+// 推手表的单元测试也只打包这一个入口：等候时长、后台工作要和这里用的是同一份
+export { parseWrist, recordWristReceipts, upsertWrist, WRIST_COST, WRIST_TIMING, wristPush, wristReceiptsOnly, wristSteps, wristWork, wristWorkPending, wristWorkSettled } from "./wrist";
 import { applyPolicy, applyQuietHours, isQuietNow, releaseDedupe } from "./policy";
-import { allow } from "./ratelimit";
-import { isCritical, splitRecipients } from "./receivers";
+import { allow, BURST_TIER, NORMAL_TIER, type PushTier } from "./ratelimit";
+import { anyGroupSettings, groupOnlyTier, groupSettingKey, isCritical, normalizeGroupName, splitRecipients } from "./receivers";
 // 按人分拨的规则在 receivers.ts；从这里再导出一次，推送的单元测试照旧只打包这一个入口
-export { splitRecipients };
+export { groupOnlyTier, groupSettingKey, normalizeGroupName, splitRecipients };
 import type { Account, Channel, Device, Env, PushParams, PushResult, RepeatRecord, TextParam } from "./types";
 
 /** 所有认识的推送参数名。既用于从 query / body 里挑字段，也是通道默认值的白名单 */
 export const PARAM_KEYS = [
   "title", "subtitle", "body", "level", "volume", "badge", "call",
   "autoCopy", "copy", "sound", "soundUrl", "icon", "group", "ciphertext", "iv",
-  "isArchive", "ttl", "url", "image", "markdown", "action", "id", "delete",
-  "tags", "status", "repeat", "actions", "callback", "live",
+  "isArchive", "ttl", "url", "image", "images", "markdown", "action", "id", "delete",
+  "tags", "status", "repeat", "actions", "callback", "live", "occurredAt",
 ] as const;
 
 /**
@@ -49,9 +52,30 @@ const ALIASES: Record<string, string> = {
   automaticallycopy: "autoCopy",
   isarchive: "isArchive",
   sound_url: "soundUrl",
+  "images[]": "images",
+  occurred_at: "occurredAt",
   device_key: "__ignored",
   device_keys: "__ignored",
 };
+
+/**
+ * 装推送 key 的字段：device_key、device_keys、表单里的 device_keys[]，也认 deviceKey 这类写法（不分大小写）。
+ * 它们是凭据，不是推送参数：批量接口 /push 摘出来当 key 用，别的入口直接丢掉 —— 一概不进推送内容，
+ * 通用 JSON 兜底排「键：值」时也看不到它们（见 takeKeys）
+ */
+const KEY_FIELD = /^device_?keys?(?:\[\])?$/i;
+
+/** 一串 key → 各个 key：逗号、空格、换行都能分隔（key 本身不含这些字符） */
+export function splitKeys(raw: string): string[] {
+  return raw.split(/[\s,]+/).filter(Boolean);
+}
+
+/** 一个装 key 的字段的值 → 各个 key：字符串按分隔符拆开，数组逐项拆（只收字符串）；别的类型不收 */
+function keysOf(value: unknown): string[] {
+  if (typeof value === "string") return splitKeys(value);
+  if (Array.isArray(value)) return value.flatMap((item) => (typeof item === "string" ? splitKeys(item) : []));
+  return [];
+}
 
 /** 这个字段名是不是 Pigeon 认得的参数（含别名） */
 function isParamName(raw: string): boolean {
@@ -112,6 +136,11 @@ function scalar(name: string, raw: unknown): string | null {
   if (name === "tags" && Array.isArray(raw) && raw.every((t) => typeof t === "string" || typeof t === "number")) {
     return raw.join(",");
   }
+  // 几张图写成数组（"images": ["https://…", "https://…"]，image 写成数组的也收）：用换行连起来 ——
+  // 地址里可能有逗号（图床的裁剪参数 w_100,h_100），不能像标签那样用逗号连。规整见 gatherImages
+  if ((name === "images" || name === "image") && Array.isArray(raw) && raw.every((u) => typeof u === "string")) {
+    return raw.join("\n");
+  }
   // actions 在 JSON 请求体里常直接写成数组/对象；表单和 query 里是 JSON 字符串。两种都收进来，
   // 统一交给 parseActions 去认（它 JSON 和简写都吃）
   if (name === "actions" && raw !== null && typeof raw === "object") {
@@ -134,6 +163,7 @@ export function defaultParamValue(name: string, raw: unknown): string | null {
 /** 把一份来源（query、表单、JSON）里认得的参数收进 into，返回认出了几个 */
 function absorb(into: PushParams, source: Iterable<[string, unknown]>): number {
   const soft: Partial<Record<"body" | "subtitle", string>> = {};
+  const repeated = new Set<string>();
   let recognised = 0;
   for (const [rawName, rawValue] of source) {
     if (rawValue === null || rawValue === undefined) continue;
@@ -152,6 +182,13 @@ function absorb(into: PushParams, source: Iterable<[string, unknown]>): number {
     if (!name) continue;
     const value = scalar(name, rawValue);
     if (value === null || value === "") continue;
+    // 同一份来源里写了好几个 images（?images=a&images=b、表单里的 images[]）：接着往后排，不是后一个盖掉前一个
+    if (name === "images" && repeated.has(name) && into.images) {
+      into.images += `\n${value}`;
+      recognised += 1;
+      continue;
+    }
+    repeated.add(name);
     (into as Record<string, string>)[name] = SWITCH_PARAMS.has(name) ? normalizeSwitch(value) : value;
     recognised += 1;
   }
@@ -205,11 +242,95 @@ export function hasContent(params: PushParams): boolean {
 
 /**
  * 通道默认值垫底，这次请求带来的覆盖在上面。
- * 默认值里的 delete 不算：撤回是针对某一条消息的动作，当成默认值的话每条推送都成了撤回
+ * 默认值里的 delete 不算：撤回是针对某一条消息的动作，当成默认值的话每条推送都成了撤回。
+ * 合上之后仍然没有标题的，Markdown 第一行的「# 标题」提成标题（见 promoteHeading）
  */
 export function withDefaults(channel: Pick<Channel, "defaults">, own: PushParams): PushParams {
-  const { delete: _notADefault, ...defaults } = channel.defaults ?? {};
-  return promoteMarkdown({ ...defaults, ...own });
+  // 原始发生时间同理：说的是这一条，当成默认值就是每条都写同一个时刻
+  const { delete: _notADefault, occurredAt: _notADefaultEither, ...defaults } = channel.defaults ?? {};
+  return promoteMarkdown(promoteHeading({ ...defaults, ...own }));
+}
+
+/** 一级标题的开头「# 」：# 后面要有空白（同 CommonMark，「#标签」不算）；「##」及更深的不认 */
+const H1_OPEN = /^ {0,3}#[ \t]/;
+
+/**
+ * 第一行超过这么多字就不当标题看：锁屏上的标题本来就只显示一两行，几百字的「标题」提上去也没用。
+ * 也给这一行上的处理（去链接、去记号）定个上限 —— 群机器人格式的请求体能到 1 MB，第一行可以几百 KB 长
+ */
+const HEADING_MAX_CHARS = 300;
+
+/**
+ * 第一行 → 一级标题的文字；不是一级标题回 undefined。末尾收尾的一串 #（前面隔着空白，同 CommonMark）不要。
+ * 逐字处理，不用带回溯的正则：原先的 /(.*?)(?:[ \t]+#+)?[ \t]*$/ 遇上「# a」加一长串空格再加一个字，回溯是平方级的，
+ * 60 KB 的一行就要几秒 CPU
+ */
+function h1Text(line: string): string | undefined {
+  if (line.length > HEADING_MAX_CHARS) return undefined;
+  const open = H1_OPEN.exec(line);
+  if (!open) return undefined;
+  let text = line.slice(open[0].length).trimEnd();
+  let end = text.length;
+  while (end > 0 && text[end - 1] === "#") end -= 1;
+  if (end < text.length && (end === 0 || text[end - 1] === " " || text[end - 1] === "\t")) text = text.slice(0, end);
+  return text.trim() || undefined;
+}
+
+/**
+ * 标题里的链接、图片只留文字：「# [2.0.0](https://…/compare/v1.9.0...v2.0.0) (2026-12-01)」这种发版说明的开头，
+ * 去记号时链接写成「文字（网址）」，锁屏标题上就是一长串网址
+ */
+function linkText(heading: string): string {
+  return heading.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1");
+}
+
+/** 开头的空行（连同换行）。只去整行空白，第一行有内容的缩进留着 —— Markdown 里缩进是有意思的 */
+const LEADING_BLANK_LINES = /^(?:[ \t]*\r?\n)+/;
+
+/** 正文去掉第一行（它就是提成标题的那一行时）：发送方另写的纯文字版里也常把标题写在第一行 */
+function withoutHeadingLine(body: string, line: string, title: string): string {
+  const text = body.replace(LEADING_BLANK_LINES, "");
+  const newline = text.search(/\r?\n/);
+  const first = (newline < 0 ? text : text.slice(0, newline)).trim();
+  if (first !== line.trim() && first !== title) return body;
+  return newline < 0 ? "" : text.slice(newline).replace(LEADING_BLANK_LINES, "");
+}
+
+/**
+ * 没有标题、内容是 Markdown、第一行是一级标题「# 某某」：把「某某」提成通知标题，Markdown 原文和正文里都去掉这一行。
+ * 不去掉的话，新版 App 在标题下面又渲染一遍同样的大标题，旧版 App（只认纯文字的正文）正文第一行也还是它。
+ * 去掉之后正文什么都不剩（整条只有一个标题）的，正文就用标题，免得推出一条空正文。
+ *
+ * 只认一级：AI、CI 的报告常以「## Summary」「## 概述」开头，提出来的标题没有信息量。超过 300 字的一行不当标题。
+ * 标题里的链接只留文字（见 linkText）。纯文字的 body 一概不猜（「# 3 号机」可能就是正文）；加密的内容服务端看不到，不动；撤回只看 id，也不动。
+ * 合上通道默认值之后才做：通道设了默认标题的以默认标题为准，「# 某某」照旧留在正文里
+ */
+function promoteHeading(params: PushParams): PushParams {
+  if (params.title || !params.markdown || params.ciphertext || isRetraction(params)) return params;
+  const markdown = params.markdown;
+  const source = markdown.replace(LEADING_BLANK_LINES, "");
+  const newline = source.search(/\r?\n/);
+  const line = newline < 0 ? source : source.slice(0, newline);
+  const heading = h1Text(line);
+  if (!heading) return params;
+  const title = markdownPlain(linkText(heading)).trim() || heading;
+  if (!title) return params;
+  const rest = newline < 0 ? "" : source.slice(newline).replace(LEADING_BLANK_LINES, "");
+
+  params.title = title;
+  // 正文是从原文算出来的（没另给、给的就是同一段原文，或者是上一轮算好的纯文字）：去掉，下面按剩下的原文重算。
+  // 发送方另写的纯文字版留着，只去掉和标题一样的第一行
+  const body = params.body?.trim();
+  const derived = !body || body === markdown.trim() || params.body === (markdownPlain(markdown) || markdown.trim());
+  if (derived) delete params.body;
+  else if (params.body) params.body = withoutHeadingLine(params.body, line, title);
+  if (rest.trim()) {
+    params.markdown = rest;
+  } else {
+    delete params.markdown;
+  }
+  if (!params.markdown && !params.body?.trim()) params.body = title;
+  return params;
 }
 
 /** 折叠通知、认领和按钮接口都只收 64 字节以内的消息 id */
@@ -227,7 +348,10 @@ export async function scopedMessageId(scope: string, id: string): Promise<string
   return `${scope}#${(await sha256(id)).slice(0, 32)}`;
 }
 
-/** POST /push 的 JSON 请求体 → 推送参数。和路径式推送同一套别名、开关和 markdown 规则 */
+/**
+ * 一个 JSON 对象 → 推送参数（群机器人地址上拼的参数、MCP 的工具参数）。和路径式推送同一套别名、开关和 markdown 规则；
+ * 不做通用 JSON 兜底。批量接口 /push 走 collectBatch，和路径式推送整套一样
+ */
 export function paramsFromJson(payload: Record<string, unknown>): PushParams {
   const params: PushParams = {};
   absorb(params, Object.entries(payload));
@@ -238,10 +362,11 @@ export function paramsFromJson(payload: Record<string, unknown>): PushParams {
 
 /**
  * 通用请求头：`curl -H "Title: 磁盘告警" -H "Priority: 4" -d "剩余 3%" …` 这种写法，
- * 正文放请求体、其余放头里，不必拼 JSON。只认这几个，别的头一概不看。
+ * 正文放请求体、其余放头里，不必拼 JSON。只认这几个，别的头一概不看。路径式推送和批量接口 /push 都认
  */
 const HEADER_PARAMS: [string, TextParam][] = [
   ["title", "title"],
+  ["subtitle", "subtitle"],
   ["priority", "level"],
   ["tags", "tags"],
   ["click", "url"],
@@ -323,6 +448,31 @@ interface ParsedBody {
   ignored?: string[];
   /** 通用 JSON 兜底猜出来的字段：query、请求头里明写了的，以明写的为准 */
   guessed?: (keyof PushParams)[];
+  /** 整个请求不收（批量接口收到了顶层是数组的 JSON），由入口回 400 */
+  rejected?: string;
+}
+
+/** 解析请求体时的附加要求 */
+interface BodyOptions {
+  /** 批量接口 /push：装 key 的字段（见 KEY_FIELD）里的 key 收进这里。不给就丢掉 —— 别的入口的 key 在地址里 */
+  keys?: string[];
+}
+
+export const BATCH_ARRAY = "请求体是 JSON 数组：/push 一次推一条消息，要推给几个 key 就把它们写进 device_keys";
+
+/** 摘掉装 key 的字段（key 收进 keys），剩下的字段原样返回。返回摘掉了几个 */
+function takeKeys(entries: [string, unknown][], keys?: string[]): { rest: [string, unknown][]; took: number } {
+  const rest: [string, unknown][] = [];
+  let took = 0;
+  for (const [name, value] of entries) {
+    if (!KEY_FIELD.test(name)) {
+      rest.push([name, value]);
+      continue;
+    }
+    took += 1;
+    keys?.push(...keysOf(value));
+  }
+  return { rest, took };
 }
 
 const GENERIC_JSON =
@@ -417,6 +567,16 @@ function jsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
+/** 整个请求体是一个 JSON 数组 */
+function isJsonArray(text: string): boolean {
+  if (!text.trimStart().startsWith("[")) return false;
+  try {
+    return Array.isArray(JSON.parse(text));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 请求体 → 参数。
  *
@@ -424,8 +584,13 @@ function jsonObject(text: string): Record<string, unknown> | null {
  * 整句话被当成一个没有值的字段名，按表单解析就只剩空白 —— 推出去只有标题，或者干脆 400。
  * 所以纯文字（text/*、没写类型）和「字段全都没有值的表单」都把原文当正文，
  * 思路同心跳的失败说明（routes/heartbeat.ts）。
+ *
+ * 先看内容再看类型：以「{」开头、解析得出一个 JSON 对象的，不管声明的是什么类型都按 JSON 读。
+ * `curl -d '{"title":…}'` 不加 -H 时类型是表单，按表单读的话整段 JSON 成了一个没有值的字段名，被当成一句话原样推出去。
+ *
+ * 装 key 的字段（device_key、device_keys……）先摘掉，再交给参数解析和通用 JSON 兜底：key 是凭据，绝不进推送内容
  */
-async function parseBody(raw: Uint8Array, contentType: string): Promise<ParsedBody> {
+async function parseBody(raw: Uint8Array, contentType: string, options: BodyOptions = {}): Promise<ParsedBody> {
   const text = new TextDecoder().decode(raw);
   if (text.trim() === "") return { params: {} };
   const type = contentType.toLowerCase();
@@ -434,8 +599,25 @@ async function parseBody(raw: Uint8Array, contentType: string): Promise<ParsedBo
   let recognised = 0;
   let generic: Fallback | null = null;
   let ignored: string[] = [];
+  // 一个 JSON 对象：摘掉 key 再按字段读。摘下来的 key 也算认出来了 —— 只带 key 和请求头的请求体不该说「没有认得的字段」
+  const fromObject = (object: Record<string, unknown>) => {
+    const { rest, took } = takeKeys(Object.entries(object), options.keys);
+    ({ recognised, generic, ignored } = absorbJson(params, Object.fromEntries(rest)));
+    recognised += took;
+  };
+  const fromForm = (entries: [string, unknown][]) => {
+    const { rest, took } = takeKeys(entries, options.keys);
+    const styled = serviceParams(rest);
+    ignored = styled.ignored;
+    recognised = absorb(params, styled.entries) + took;
+  };
 
-  if (type.includes("json")) {
+  const object = jsonObject(text);
+  // 批量接口一次推一条消息：顶层是数组的整个不收（路径式推送照旧按通用 JSON 取第一项）
+  if (!object && options.keys && isJsonArray(text)) return { params, rejected: BATCH_ARRAY };
+  if (object) {
+    fromObject(object);
+  } else if (type.includes("json")) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(text);
@@ -454,24 +636,18 @@ async function parseBody(raw: Uint8Array, contentType: string): Promise<ParsedBo
       // 原文用了百分号编码（--data-urlencode）就解码；没编码的取原文 —— 表单解码会把 + 变成空格
       rawText = /%[0-9a-f]{2}/i.test(text) ? formDecode(text) : text;
     } else {
-      const styled = serviceParams(form);
-      ignored = styled.ignored;
-      recognised = absorb(params, styled.entries);
+      fromForm(form);
     }
   } else if (type.includes("multipart/form-data")) {
     try {
       const form = await new Response(raw, { headers: { "content-type": contentType } }).formData();
-      const styled = serviceParams([...form.entries()] as [string, unknown][]);
-      ignored = styled.ignored;
-      recognised = absorb(params, styled.entries);
+      fromForm([...form.entries()] as [string, unknown][]);
     } catch {
       // 多部分表单坏了：当没认出来
     }
   } else if (type === "" || type.startsWith("text/")) {
-    // fetch() 直接传字符串时类型是 text/plain，里面装的常常是 JSON
-    const object = jsonObject(text);
-    if (object) ({ recognised, generic, ignored } = absorbJson(params, object));
-    else rawText = text;
+    // fetch() 直接传字符串时类型是 text/plain，里面装的常常是 JSON（上面已经认过了）
+    rawText = text;
   }
 
   if (rawText !== null) {
@@ -585,9 +761,28 @@ export async function collectRequest(
   pathText: string[],
   channel: Pick<Channel, "defaults">,
 ): Promise<CollectedRequest> {
+  const { own, warnings, ignored } = await gather(request, url, pathText);
+  return { params: withDefaults(channel, own), own, warnings, ignored };
+}
+
+/** 一次请求自己带来的参数（还没合上通道默认值），以及收集时的提示 */
+interface Gathered {
+  own: PushParams;
+  warnings: string[];
+  ignored: string[];
+  /** 整个请求不收的原因（见 ParsedBody.rejected） */
+  rejected?: string;
+}
+
+/**
+ * query → 请求头 → 请求体 → 路径段，后面的覆盖前面的（见 collectRequest）。
+ * keys 给了（批量接口）：query 和请求体里装 key 的字段收进去，请求体里的在前；没给就丢掉
+ */
+async function gather(request: Request, url: URL, pathText: string[], keys?: string[]): Promise<Gathered> {
   const warnings: string[] = [];
   const fromQuery: PushParams = {};
-  const query = serviceParams(url.searchParams.entries());
+  const queryKeys: string[] = [];
+  const query = serviceParams(takeKeys([...url.searchParams.entries()], queryKeys).rest);
   absorb(fromQuery, query.entries);
   const ignored = [...query.ignored];
   const fromHeaders = headerParams(request.headers);
@@ -596,20 +791,48 @@ export async function collectRequest(
   if (request.method !== "GET" && request.method !== "HEAD") {
     // 先按上限把原文读下来，再按类型解析：request.json() / formData() 不看大小，
     // 几十 MB 的请求体会被整个收进内存
-    const parsed = await parseBody(await readBody(request), request.headers.get("content-type") ?? "");
+    const parsed = await parseBody(await readBody(request), request.headers.get("content-type") ?? "", { keys });
+    if (parsed.rejected) return { own: {}, warnings, ignored, rejected: parsed.rejected };
     fromBody = parsed.params;
     // 兜底猜出来的标题正文不盖过 query、请求头里明写的
     for (const k of parsed.guessed ?? []) if (fromQuery[k] !== undefined || fromHeaders[k] !== undefined) delete fromBody[k];
     if (parsed.warning) warnings.push(parsed.warning);
     for (const name of parsed.ignored ?? []) if (!ignored.includes(name)) ignored.push(name);
   }
+  keys?.push(...queryKeys);
 
   // 路径段：/{key}/body · /{key}/title/body · /{key}/title/subtitle/body
   const { fields: fromPath, rejoined } = pathFields(pathText);
   if (rejoined) warnings.push(PATH_REJOINED);
 
   const own = promoteMarkdown({ ...fromQuery, ...fromHeaders, ...fromBody, ...fromPath });
-  return { params: withDefaults(channel, own), own, warnings, ignored };
+  return { own, warnings, ignored };
+}
+
+/** POST /push 收下的一次请求：要推给哪些 key，和这次请求自己带来的参数（每个 key 再各自合上自己通道的默认值） */
+export interface BatchRequest {
+  /** 去重之后、按出现顺序的 key：请求体里的在前，地址上 ?device_key= 的在后。Authorization: Bearer 由入口另补 */
+  keys: string[];
+  own: PushParams;
+  warnings: string[];
+  ignored: string[];
+  /** 整个请求不收的原因（顶层是数组的 JSON），入口回 400 */
+  rejected?: string;
+}
+
+/**
+ * 批量接口 /push：和路径式推送同一套解析 —— JSON、表单、multipart、纯文字里装着的 JSON 都收，
+ * query 和请求头（Title、Subtitle、Priority、Tags、Click、Id）照样生效，优先级 query < 请求头 < 请求体。
+ *
+ * key 可以写在请求体的 device_key、device_keys 里（列表；逗号、空格、换行分隔的一串；表单里重复写或写成 device_keys[]），
+ * 也可以写在地址上 ?device_key=。各处的合在一起、去掉重复的，保留第一次出现的顺序。
+ * 装 key 的字段先摘掉再解析参数，key 绝不会被当成正文推出去。
+ * 请求体超过 64 KB 抛 BodyTooLarge（见 body.ts），由入口回 413
+ */
+export async function collectBatch(request: Request, url: URL): Promise<BatchRequest> {
+  const keys: string[] = [];
+  const gathered = await gather(request, url, [], keys);
+  return { ...gathered, keys: [...new Set(keys)] };
 }
 
 /** 只要参数的简便写法（测试和旧调用方用） */
@@ -723,12 +946,16 @@ export function soundForDevice(sound: unknown, device: Pick<Device, "supports">)
   return older ? `${older}.caf` : sound;
 }
 
-/** 推给这台设备的 payload：铃声要换（见 soundForDevice）才另复制一份，其余设备共用同一份 */
-function payloadForDevice(payload: Record<string, unknown>, device: Device): Record<string, unknown> {
-  const aps = payload.aps as Record<string, unknown> | undefined;
-  if (!aps) return payload;
+/**
+ * 推给这台设备的 payload：铃声要换（见 soundForDevice）、旧版 App 的 http 图片和链接铃声要换成 https（见 legacyMediaPayload）
+ * 才另复制一份，其余设备共用同一份。member：群组里创建者以外的成员（旧版 App 的成员另拿掉局域网地址，见 legacyMediaPayload）
+ */
+function payloadForDevice(payload: Record<string, unknown>, device: Device, member = false): Record<string, unknown> {
+  const media = knowsHttpMedia(device) ? payload : legacyMediaPayload(payload, member);
+  const aps = media.aps as Record<string, unknown> | undefined;
+  if (!aps) return media;
   const sound = soundForDevice(aps.sound, device);
-  return sound === aps.sound ? payload : { ...payload, aps: { ...aps, sound } };
+  return sound === aps.sound ? media : { ...media, aps: { ...aps, sound } };
 }
 
 /** 铃声名去掉首尾空白、.caf，统一小写：服务端只拿它来比对 */
@@ -805,11 +1032,26 @@ function localize(alert: Record<string, unknown>, loc: PushParams["loc"]): void 
 }
 
 /**
+ * 正文参数里哪几个是时长（PushParams.loc.durations）→ payload 顶层的 loc_dur：和 loc-args 一样长，时长的位置是秒数，
+ * 别的是 null。没有时长不带。旧版 App 不认它，照样显示参数里按中文写好的时长
+ */
+function locDurations(loc: PushParams["loc"]): (number | null)[] | undefined {
+  const count = (loc?.body?.length ?? 0) - 1;
+  if (!loc?.body?.[0] || count <= 0 || !loc.durations) return undefined;
+  const list = Array.from({ length: count }, (_, i) => {
+    const n = loc.durations?.[i];
+    return typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.round(n)) : null;
+  });
+  return list.some((n) => n !== null) ? list : undefined;
+}
+
+/**
  * 组装 APNs payload。
  *
  * 顶层扩展字段（icon / url / copy …）不放在 aps 里，是因为 aps 是 Apple 保留的
  * 命名空间，自定义键必须与它平级；App 的 Notification Service Extension 从顶层读。
- * 反过来，系统要认的东西（级别、铃声、角标）必须进 aps，放在顶层等于没写。
+ * 反过来，系统要认的东西（级别、铃声）必须进 aps，放在顶层等于没写。
+ * 角标是有意不进 aps 的：发送方给的 badge 放在顶层，由通知扩展按接收方的设置决定用不用（见下面 badge）。
  */
 export function buildPayload(
   params: PushParams,
@@ -843,12 +1085,16 @@ export function buildPayload(
   const level = interruptionLevel(params.level);
   if (level) aps["interruption-level"] = level;
 
-  if (params.badge !== undefined) {
-    const badge = Number(params.badge);
-    if (Number.isInteger(badge) && badge >= 0) aps.badge = badge;
-  }
-
   const payload: Record<string, unknown> = { aps };
+  // 服务端写的正文里的时长：新版 App 按所选语言重写（见 locDurations）
+  const durations = locDurations(params.loc);
+  if (durations) payload.loc_dur = durations;
+
+  // 图标上的数字不进 aps.badge：系统会直接拿 aps.badge 设图标，通知扩展没跑成（崩了、被系统收走）时，
+  // 图标就成了发送方的数。放在顶层，由 App 的通知扩展按接收方的设置决定用不用 ——
+  // 只有接收方在「图标上的数字」里选了由这个通道设才生效（见 shapeParams 的提示）。旧版 App 从来不照它设，不受影响
+  const badge = badgeValue(params.badge);
+  if (badge !== undefined) payload.badge = badge;
 
   // App 端从 payload 顶层读这些。repeat 到这里已经由 deliver 规整成分钟数。
   // ttl 不原样下发：deliver 把它换算成到期时刻 expires（Unix 秒），见 deliverInternal 的 finish
@@ -865,6 +1111,9 @@ export function buildPayload(
     const v = params[k];
     if (typeof v === "string" && v !== "") payload[wireName[k] ?? k] = v;
   }
+  // 第 2 张起的图：字符串数组（image 是第一张）。旧版 App 不认，推给它们时拿掉（见 legacyMediaPayload）
+  const images = mediaList(params.images);
+  if (images.length > 0) payload.images = images;
   // 原文是 Markdown：正文已经是去掉记号的纯文字（见 promoteMarkdown），App 凭 fmt 知道按 markdown 原文渲染
   if (params.markdown) payload.fmt = "md";
   // 连响和链接铃声只跟着出声的通知走：静默的、免打扰降级的（applyQuietHours 已去掉它们）、sound=none 的，
@@ -984,11 +1233,12 @@ export const TRUNCATION_MARK = "…（已截断）";
  * 它不截短、整个拿掉（截一半的 Markdown 会剩下没闭合的代码块，而且比完整的纯文字正文还短），App 显示纯文字的正文；
  * 正文最长、最常超；标题最短、最要紧，放到最后。
  */
-const TRUNCATE_ORDER = ["markdown", "body", "copy", "subtitle", "title"] as const;
+const TRUNCATE_ORDER = ["markdown", "images", "body", "copy", "subtitle", "title"] as const;
 type TruncatableField = (typeof TRUNCATE_ORDER)[number];
 
 const FIELD_LABELS: Record<TruncatableField, string> = {
   markdown: "markdown",
+  images: "第 2 张起的图",
   body: "正文",
   copy: "复制内容",
   subtitle: "副标题",
@@ -1033,8 +1283,16 @@ export function fitPayload(
   for (const field of TRUNCATE_ORDER) {
     const text = fitted[field];
     if (!text) continue;
-    if (field === "markdown") {
-      delete fitted.markdown;
+    // 服务端写的话带着本地化的键（loc）：它只是正文、标题的另一种说法，参数里还有一遍网址、名字，截正文、标题管不到它。
+    // 截之前先拿掉对应的那份 —— 新版、旧版 App 都退回显示中文原文，一个字没少，不算截短；还放不下再截
+    if ((field === "body" || field === "title") && fitted.loc?.[field]) {
+      fitted.loc = withoutLoc(fitted.loc, field);
+      bytes = measure(fitted);
+      if (bytes <= budget) break;
+    }
+    // markdown、第 2 张起的图：整个拿掉（截一半的 Markdown、截一半的地址都没用）。图在文字之前让位：正文比多出来的几张图要紧
+    if (field === "markdown" || field === "images") {
+      delete fitted[field];
       truncated.push(field);
       bytes = measure(fitted);
       if (bytes <= budget) break;
@@ -1070,14 +1328,22 @@ export function fitPayload(
   return { params: fitted, truncated, bytes };
 }
 
+/** 拿掉正文（连同它参数里的时长）或标题的本地化键；什么都不剩就整个不要 */
+function withoutLoc(loc: NonNullable<PushParams["loc"]>, field: "body" | "title"): PushParams["loc"] {
+  const rest = { ...loc };
+  delete rest[field];
+  if (field === "body") delete rest.durations;
+  return rest.title || rest.body ? rest : undefined;
+}
+
 /**
  * 认得、但这一版 App 不照办的参数：发送方以为设上了，其实没有任何效果。
  * 响应里列出来（ignored），免得有人对着一个不生效的参数调半天。
- * badge：角标由 App 按未读条数自己算，发送方给的会被覆盖。
  * volume：只对真正的 critical 有用，而 critical 在拿到 Apple 的授权之前按时效性送。
- * call、ttl、action、markdown 以前也在这里，现在都生效了（新版 App）：见 buildPayload 和 deliverInternal
+ * call、ttl、action、markdown 以前也在这里，现在都生效了（新版 App）：见 buildPayload 和 deliverInternal。
+ * badge 也挪走了：接收方在 App 里选了由这个通道设图标数字时生效，响应的 warnings 里提醒一句（见 shapeParams）
  */
-export const NOOP_PARAMS = ["badge", "volume"] as const;
+export const NOOP_PARAMS = ["volume"] as const;
 
 /** 这次请求带了哪些不生效的参数。和通道默认值一模一样的不算 —— 那不是这次请求带来的 */
 export function ignoredParams(params: PushParams, defaults?: Partial<PushParams>): string[] {
@@ -1089,6 +1355,7 @@ export function ignoredParams(params: PushParams, defaults?: Partial<PushParams>
 
 /** markdown 原文放不下、整个拿掉时回给发送方的话 */
 export const MARKDOWN_DROPPED = "Markdown 原文太长放不下，只推了纯文字的正文：加粗、列表这些格式没了";
+export const IMAGES_DROPPED = "内容太长放不下第 2 张起的图，只推了第一张：单条推送最多 4KB";
 
 /** 截不动、放不下时回给发送方的话。密文和链接截了就坏了，只能请发送方自己缩短 */
 function tooLarge(bytes: number, params: PushParams): Rejection {
@@ -1140,19 +1407,45 @@ function capCritical(params: PushParams): PushParams {
   return isCritical(params.level) ? { ...params, level: "timeSensitive" } : params;
 }
 
-/** 并发推给每台设备，死 token 按各自的账号归堆，交给 recordPushOutcome 分别清理 */
+/**
+ * 只因为接收者自己的分组设置（免打扰、只静默送达）静默送达的那一版（见 receivers.ts groupOnlyTier）：
+ * 和别的静默版一模一样（applyQuietHours），另带 ring —— 原本那一版的级别（level，发送方没写就没有）、aps.sound 原样（sound）、连响（call）。
+ * - 新版 App 历史里照 ring.level 记，不记成「静默」：和只在 App 里静默时一样，详情、卡片上看得出这条原本是时效性的
+ * - 这台设备刚在本机点了「恢复提醒」、服务端还没跟上时（改动还在路上，存储缓存最多约一分钟），通知扩展照它响回来
+ *   （App 的 GroupSettings.ringsAgainHere）。别的情况一律照静默：别的设备刚设的免打扰，这台的镜像可能还没更新
+ * - 旧版 App 不认，照静默送达
+ * 原本那一版本来就不响（passive）、撤回：不带 ring，和别的静默版一样
+ */
+export function groupQuietPayload(params: PushParams, category: string, origin?: Origin): Record<string, unknown> {
+  const quiet = buildPayload(applyQuietHours(params), category, origin);
+  if (isRetraction(params) || interruptionLevel(params.level) === "passive") return quiet;
+  const loud = buildPayload(params, category, origin);
+  const ring: Record<string, string> = {};
+  if (typeof loud.level === "string") ring.level = loud.level;
+  const sound = (loud.aps as Record<string, unknown>).sound;
+  if (typeof sound === "string") ring.sound = sound;
+  if (loud.call === "1") ring.call = "1";
+  quiet.ring = ring;
+  return quiet;
+}
+
+/**
+ * 并发推给每台设备，死 token 按各自的账号归堆，交给 recordPushOutcome 分别清理。
+ * ownerId：通道创建者。给了的，别的账号就是群成员（推给旧版 App 的成员时拿掉局域网的图片、图标，见 payloadForDevice）
+ */
 async function fanOut(
   env: Env,
   targets: Target[],
   payload: Record<string, unknown>,
   headers: ApnsHeaders,
+  ownerId?: string,
 ): Promise<{ results: PushResult[]; delivered: number; deadByAccount: Map<string, string[]> }> {
   // APNs 早先报过失效的 token 立了墓碑、还挂在账号上（等本人来访才摘，见 recordPushOutcome），这里跳过
   const dead = await deadTokens(env, targets.map((t) => t.device));
   if (dead.size > 0) targets = targets.filter((t) => !dead.has(t.device.token));
   // 旧版 App 没有的内置铃声，推给它时换成它有的（见 soundForDevice）
   const results = await Promise.all(
-    targets.map((t) => pushToDevice(env, t.device, payloadForDevice(payload, t.device), headers)),
+    targets.map((t) => pushToDevice(env, t.device, payloadForDevice(payload, t.device, ownerId !== undefined && t.accountId !== ownerId), headers)),
   );
   const deadByAccount = new Map<string, string[]>();
   results.forEach((result, i) => {
@@ -1181,7 +1474,7 @@ export interface Rejection {
  * 接收者名单决定「推给谁」。群组就是在后者上多几个人。
  */
 export interface DeliveryReport {
-  /** 因接收者开了免打扰而静默送达（不响、不亮屏）的设备数 */
+  /** 因接收者开了免打扰（通道的、分组的）、设了最低级别而静默送达（不响、不亮屏）的设备数 */
   muted?: number;
   results: PushResult[];
   delivered: number;
@@ -1205,6 +1498,11 @@ export interface DeliveryReport {
   repeatSkipped?: RepeatLimit;
   /** 实时活动这一路：开了、更新了、结束了几个（见 live.ts） */
   live?: LiveReport;
+  /**
+   * 这一分钟通道推得太多（超过照常响的额度、没到上限，见 pushGate）：这条静默送达了。
+   * 响应里原样给出 throttled: "quiet"，脚本不用解析 warnings 的中文就知道该放慢
+   */
+  throttled?: "quiet";
 }
 
 /**
@@ -1225,7 +1523,10 @@ export interface DeliverOptions {
   sentAt?: number;
   /** 补发时给出：原消息截短过（存下来的已是截短后的内容，这里量不出来了） */
   truncated?: boolean;
-  /** 用发送令牌推的：令牌的名字，payload 带 from，App 显示「来自：NAS」（见 tokens.ts） */
+  /**
+   * 用发送令牌推的：令牌的名字，payload 带 from，App 显示「来自：NAS」（见 tokens.ts）。
+   * 没用令牌、从适配器或群机器人格式进来的：来源名（见 withSource）
+   */
   from?: string;
   /**
    * 用发送令牌推的：消息 id 的前缀（见 tokens.ts tokenIdScope）。推送方给的 id、服务端补的 id 都加上，
@@ -1281,17 +1582,64 @@ export const CRITICAL_PENDING = "level=critical：暂时按时效性送达，手
 export const CALL_NOTE = "call=1：铃声会连响约 30 秒（需要新版 App；静默送达的不响）";
 export const CALL_SILENT = "call=1 没有生效：这条消息本来就不出声（passive 或 sound=none）";
 export const GROUP_AUTOCOPY = "autoCopy=1：群成员的手机不会自动改写剪贴板，只留复制按钮；群主自己的手机照常自动复制";
+/** 群里的 action=copy：和 autoCopy 一个规矩，成员点通知弹出复制、分享等操作，复制不复制由成员自己点 */
+export const GROUP_ACTION_COPY = "action=copy：群成员点通知不会自动复制，弹出复制、分享等操作由成员自己点；群主自己的手机照常复制";
 export const GROUP_SOUND_URL = "soundUrl：群成员的手机不下载链接铃声，响的是成员给这个群选的铃声（没选过就按 sound）；群主自己的手机照常";
+/** 个人通道带了 badge：接收方不选这个通道，图标上照旧是 App 自己算的数（服务端不知道接收方选了哪个，每次都提一句） */
+export const BADGE_NEEDS_CHOICE = "badge：接收方要在设置里选这个通道来设图标数字（新版 App 的「设置 → 通知与铃声 → 图标上的数字 → 由某个通道设」），没选时图标上照旧是 App 自己算的数";
+/** 群组带了 badge：群主不能改成员图标上的数，成员也选不了群来设 */
+export const GROUP_BADGE = "badge：群组里不生效，成员图标上的数字由各自的 App 管，已忽略";
+/** 撤回带了 badge：撤回推出去的只有「此消息已撤回」，不带它 */
+export const RETRACT_BADGE = "badge：撤回不改图标上的数字，已忽略（要改就另推一条带 badge 的消息）";
+
+/** 推送参数 badge 规整成图标上的数：不小于 0 的整数，别的写法不认 */
+export function badgeValue(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const text = raw.trim();
+  if (!/^\d+$/.test(text)) return undefined;
+  const value = Number(text);
+  return value <= 2_147_483_647 ? value : undefined;
+}
 
 /** ttl 的上限：30 天。再长就和不设一样了，到期撤回的记录也不该在 KV 里躺几个月 */
 export const TTL_MAX_SECONDS = 30 * 86_400;
 /** 链接铃声地址的长度上限（字节）。它也占 payload 的 4KB */
 export const SOUND_URL_MAX_BYTES = 512;
 
+/** 原始发生时间最早能早到多久以前：自建加密中继最多排队 24 小时，留足余量；再早的多半是写错了单位 */
+export const OCCURRED_AT_MAX_AGE_MS = 72 * 3600_000;
+/** 发送方的钟比服务端快这么多以内的，按现在算；再快就当写错了 */
+const OCCURRED_AT_SKEW_MS = 5 * 60_000;
+export const OCCURRED_AT_IGNORED = "occurred_at 没有生效：只认 72 小时之内、不晚于现在的时刻（Unix 秒、毫秒或 ISO 8601），这条按服务端收下的时刻算";
+
+/**
+ * 原始发生时间（occurredAt）→ 毫秒。没给是 undefined；给了但认不出、超出范围是 null（调用方在 warnings 里说一声）。
+ *
+ * 只放进 payload 的 occurred_at，不改 sent_at：多设备已读（readthrough）按 sent_at 比「读到哪」、离线补收按它取「之后漏掉的」，
+ * 拿一个早几个小时的时刻当 sent_at，补发的消息一到就会被别的设备的水位算成已读，补收也取不到它。
+ * 不早于 sentAt - 72 小时、不晚于 sentAt（快了 5 分钟以内的按 sentAt 算）
+ */
+export function occurredAtMillis(raw: string | undefined, sentAt: number): number | null | undefined {
+  const text = raw?.trim();
+  if (!text) return undefined;
+  let millis: number;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    const value = Number(text);
+    // 1e11 秒是 5138 年，1e11 毫秒是 1973 年：小于它的按秒算
+    millis = value < 1e11 ? value * 1000 : value;
+  } else {
+    millis = Date.parse(text);
+  }
+  if (!Number.isFinite(millis)) return null;
+  millis = Math.floor(millis);
+  if (millis > sentAt + OCCURRED_AT_SKEW_MS || millis < sentAt - OCCURRED_AT_MAX_AGE_MS) return null;
+  return Math.min(millis, sentAt);
+}
+
 /**
  * 局域网、本机的地址：家里的摄像头、NAS 截图常是 http://192.168.x.x、http://nas/ 或 xxx.local。
- * 和 App 的 MediaURL.isLocal 一样，只认 iOS ATS 的 NSAllowsLocalNetworking 真放行的：私有、链路本地的 IPv4 / IPv6 地址，
- * .local 结尾的，不带点的名字（localhost、nas）。.lan、.home.arpa 这类带点的 ATS 当普通域名、照样要 https，App 下不下来
+ * 和 App 的 MediaURL.isLocal 一样：私有、链路本地的 IPv4 / IPv6 地址，.local 结尾的，不带点的名字（localhost、nas）。
+ * 1.1 (155) 不加载任何 http 图片（局域网的也不，它只认 https）。.lan、.home.arpa 这类另见 isLanLike
  */
 export function isLocalHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -1314,44 +1662,227 @@ export function isLocalHost(hostname: string): boolean {
   return /^[a-z][a-z0-9-]*$/.test(host);
 }
 
-/** 家里、公司内网常用的后缀：App 不加载（ATS 当普通域名），只用来给出换成 IP 或 .local 的提示 */
+/** 家里、公司内网常用的后缀（和 App 的 MediaURL.privateSuffixes 一致）：解析出来多半是内网地址 */
 const LAN_SUFFIXES = [".lan", ".home.arpa", ".home", ".internal", ".intranet", ".localdomain", ".corp", ".private"];
 
+/** 一条推送最多带几张图（image 加 images，和 App 的 MediaURL.maxImages 一致） */
+export const MAX_IMAGES = 4;
+
+/** 写在地址里的主机名，不经 new URL 规整（它会把 http://2130706433/、http://127.1/ 规整成 127.0.0.1，App 照写的认） */
+function writtenHost(raw: string): string {
+  return /^https?:\/\/(?:[^/?#]*@)?(\[[^\]/?#]*\]|[^/?#:]*)/i.exec(raw.trim())?.[1] ?? "";
+}
+
 /**
- * image、icon 的地址：https 原样；局域网的 http 留着（新版 App 在同一个网络里能加载）；别的 http、不是网址的去掉。
- * 群里（有成员）的局域网 http 照样留着给群主自己的手机，另外说一声：成员的 App 只给自己建的通道加载局域网地址
- * （群主写的地址会让成员的手机去请求成员自己家里的设备），成员那里要 https
+ * 系统会当成 IPv4 地址去连、又不是规整的四段十进制的名字：2130706433、0x7f000001、127.1。
+ * 连到哪里要解析了才知道（可能是 192.168.1.1），和 App 的 MediaURL.isNumericShorthand 一样当局域网看
+ */
+function numericShorthand(host: string): boolean {
+  const parts = host.toLowerCase().split(".");
+  if (!parts.every((part) => /^(?:\d+|0x[0-9a-f]+)$/.test(part))) return false;
+  const canonical = parts.length === 4 && parts.every((part) => /^(?:0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+  return !canonical;
+}
+
+/**
+ * 看得出是家里、内网的设备：isLocalHost 认的，.lan、.home.arpa 这类后缀的，一串数字的 IP 写法。
+ * 和 App 的 MediaURL.isLocalNetwork + isNumericShorthand 一样：加入的群里不换 https、不加载，旧版 App 也不替它换
+ */
+export function isLanLike(raw: string): boolean {
+  let parsed = "";
+  try {
+    parsed = new URL(raw.trim()).hostname;
+  } catch {
+    return false;
+  }
+  return [parsed, writtenHost(raw)].some((name) => {
+    const bare = name.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    return isLocalHost(bare) || numericShorthand(bare) || LAN_SUFFIXES.some((suffix) => bare.endsWith(suffix) && bare.length > suffix.length);
+  });
+}
+
+/**
+ * http 的地址换成同一个地址的 https（写明了 80 端口的去掉端口）。局域网的（isLanLike）不换，给 undefined；
+ * 不是 http 的原样给回。App 的 MediaURL.upgraded 同一个规矩：加入的群、旧版 App 只认 https 时都这样换。
+ * 照写的改，不经 new URL 规整：它把中文域名换成 punycode、中文路径换成 %XX（一个字 3 字节变 9 字节），
+ * 推给旧版 App 的 payload 在量过 4KB 之后才换（见 payloadForDevice），变长了就可能超
+ */
+export function upgradeToHttps(raw: string): string | undefined {
+  const text = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== "http:") return raw;
+  if (isLanLike(text)) return undefined;
+  return text
+    .replace(/^http:\/\//i, "https://")
+    .replace(/^(https:\/\/(?:[^/?#@]*@)?(?:\[[^\]/?#]*\]|[^/?#:]*)):0*80(?=[/?#]|$)/i, "$1");
+}
+
+/** http 或 https 的网址，有主机名 */
+function mediaScheme(raw: string): "http" | "https" | null {
+  try {
+    const url = new URL(raw.trim());
+    if (!url.hostname) return null;
+    return url.protocol === "https:" ? "https" : url.protocol === "http:" ? "http" : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 图片、图标、链接铃声的地址（2026-12-02 起，机主定的）：http、https 都收，公网的、局域网的都行 ——
+ * 家里的摄像头、NAS、Home Assistant 多半只有 http。新版 App 在自己建的通道里原样加载（ATS 开了 NSAllowsArbitraryLoads）；
+ * 旧版 App（登记时没报 httpmedia）推过去之前把公网的 http 换成 https（见 payloadForDevice）。
+ * 群里（有成员）：成员的 App 只认 https —— http 先换成 https 试；局域网的地址（http、https 都算）不加载
+ * （群主写的地址会让成员的手机去请求成员自己家里的设备），群主自己的手机照原样。不是网址的、别的协议的去掉
  */
 function checkImage(params: PushParams, field: "image" | "icon", group: boolean, warnings: string[]): void {
   const raw = params[field]?.trim();
   if (!raw) return;
-  let url: URL | null = null;
-  try {
-    url = new URL(raw);
-  } catch {
-    url = null;
-  }
-  if (url?.protocol === "https:") return;
-  // 主机名按写的认：new URL 会把 http://2130706433/、http://127.1/ 规整成 127.0.0.1，App 照写的认、不加载
-  const written = /^http:\/\/(?:[^/?#]*@)?(\[[^\]/?#]*\]|[^/?#:]*)/i.exec(raw)?.[1] ?? "";
-  if (url?.protocol === "http:" && isLocalHost(url.hostname) && isLocalHost(written)) {
-    warnings.push(`${field} 是局域网里的 http 地址：手机连着同一个网络、并且是新版 App 时才显示`);
-    if (group) warnings.push(`${field}：群成员的手机不加载局域网的 http 图片，只有群主自己的手机显示；要让成员也看到，请换成 https`);
+  const scheme = mediaScheme(raw);
+  if (!scheme) {
+    delete params[field];
+    warnings.push(`${field} 不是 http 或 https 网址，已忽略`);
     return;
   }
-  delete params[field];
-  if (url?.protocol !== "http:") {
-    warnings.push(`${field} 不是 https 网址，已忽略`);
+  params[field] = raw;
+  const lan = isLanLike(raw);
+  if (scheme === "https") {
+    if (group && lan) warnings.push(groupHttpNote(field, true));
     return;
   }
-  // 看得出是家里设备的（nas.lan、简写的 127.1、末尾多个点的 nas.）告诉他手机认的写法；在局域网里换 https 多半做不到
-  const bare = url.hostname.replace(/\.$/, "");
-  const lanLike = isLocalHost(bare) || LAN_SUFFIXES.some((suffix) => bare.endsWith(suffix));
-  warnings.push(
-    lanLike
-      ? `${field} 是 http 地址，手机不会加载，已忽略：局域网里的设备要写 IP 地址、xxx.local 或不带点的名字（.lan、.home.arpa 这类不行），不然请换成 https`
-      : `${field} 是 http 地址：手机只加载 https 图片，这张不会显示，已忽略。请换成 https`,
-  );
+  if (lan) warnings.push(`${field} 是局域网里的 http 地址：手机连着同一个网络时才显示（第一次要在 App 里允许「本地网络」）`);
+  if (group) warnings.push(groupHttpNote(field, lan));
+}
+
+/** 群里的 http 地址、局域网的地址：成员那里怎样 */
+function groupHttpNote(field: string, lan: boolean): string {
+  return lan
+    ? `${field}：群成员的手机不加载局域网里的地址，只有群主自己的手机显示；要让成员也看到，请换成公网的 https 地址`
+    : `${field}：群成员的手机只加载 https，会换成同一个地址的 https 去取，取不到就不显示；群主自己的手机照 http 加载`;
+}
+
+/**
+ * 写在一起的几个地址：JSON 数组的原文、换行分开的、空格或逗号后面紧跟 http(s):// 的。
+ * 地址里本身的空格（NAS 共享、摄像头名字里常有，「https://x/Front Door/snap.jpg」）、逗号（图床的裁剪参数 w_100,h_100）不拆 ——
+ * 拆了就成了去取一个截断的地址。和 App 的 MediaURL.candidates 一样
+ */
+export function mediaList(raw: string | undefined): string[] {
+  const text = raw?.trim();
+  if (!text) return [];
+  if (text.startsWith("[")) {
+    try {
+      const list: unknown = JSON.parse(text);
+      if (Array.isArray(list)) return list.filter((u): u is string => typeof u === "string").flatMap((u) => mediaList(u));
+    } catch {
+      // 不是 JSON：按下面的分隔符拆
+    }
+  }
+  return text.split(/[\r\n]+|\s+(?=https?:\/\/)|,(?=\s*https?:\/\/)/i).map((u) => u.trim()).filter(Boolean);
+}
+
+/**
+ * 几张图（images）：image 是第一张（旧版 App 只看它），images 接着，一共最多 MAX_IMAGES 张。
+ * image 写成数组、写了好几个的，第一个留在 image，其余排到 images 前面；只给了 images 的，第一张挪进 image。
+ * 每一张和 image 同一个规矩（checkImage）；重复的、不是网址的去掉，多出来的去掉并说一声
+ */
+function gatherImages(params: PushParams, group: boolean, warnings: string[]): void {
+  // 拆开后一个网址都没有的（「not a url」）不拆：当一个写错的 image，只说一句
+  const parts = mediaList(params.image);
+  const fromImage = parts.length > 1 && parts.some((u) => mediaScheme(u) !== null) ? parts : [];
+  if (fromImage.length > 1) params.image = fromImage[0];
+  const listed = [...fromImage.slice(1), ...mediaList(params.images)];
+  delete params.images;
+  checkImage(params, "image", group, warnings);
+  if (listed.length === 0) return;
+  const seen = new Set<string>(params.image ? [params.image] : []);
+  const kept: string[] = [];
+  let invalid = 0;
+  let over = 0;
+  for (const raw of listed) {
+    if (!mediaScheme(raw)) {
+      invalid += 1;
+      continue;
+    }
+    if (seen.has(raw)) continue;
+    if (seen.size >= MAX_IMAGES) {
+      over += 1;
+      continue;
+    }
+    seen.add(raw);
+    kept.push(raw);
+  }
+  if (invalid > 0) warnings.push(`images 里有 ${invalid} 个不是 http 或 https 网址，已忽略`);
+  if (over > 0) warnings.push(`一条推送最多 ${MAX_IMAGES} 张图（image 加 images），多出来的 ${over} 张已忽略`);
+  const http = kept.filter((u) => mediaScheme(u) === "http");
+  if (http.some((u) => isLanLike(u))) warnings.push("images 里有局域网的 http 地址：手机连着同一个网络时才显示（第一次要在 App 里允许「本地网络」）");
+  // 成员那里和群主看到的不一样的：http 的（换成 https 去取），局域网的（https 的也不加载）
+  const forMembers = kept.filter((u) => mediaScheme(u) === "http" || isLanLike(u));
+  if (group && forMembers.length > 0) warnings.push(groupHttpNote("images", forMembers.every((u) => isLanLike(u))));
+  if (!params.image && kept.length > 0) params.image = kept.shift();
+  if (kept.length > 0) params.images = kept.join("\n");
+}
+
+/**
+ * 推给旧版 App（登记时没报 httpmedia，1.1 (155)）的样子：它只加载 https 的图片、图标（局域网的 http 也不加载），
+ * 不认链接铃声（sound_url）、不认 images。公网的 http 换成 https（大多数网站两样都有，见 upgradeToHttps）；
+ * 局域网的原样（换不了 https，它也不加载 —— 发送方在 legacyMediaWarnings 里看得到）；sound_url 一并换（它不看，换了无妨）；
+ * images 拿掉（省 payload，它也不看）。都不用改时原样给回同一份。
+ * member（群里创建者以外的成员）：它不分局域网、https 的都加载 —— 群主写的局域网地址（https://192.168.1.1/…、
+ * https://nas.local/…，http 的也算）推给它之前拿掉，不让成员的手机去请求成员自己网络里的设备（新版 App 自己不加载，见 checkImage）
+ */
+export function legacyMediaPayload(payload: Record<string, unknown>, member = false): Record<string, unknown> {
+  let out = payload;
+  for (const key of ["image", "icon", "sound_url"] as const) {
+    const value = payload[key];
+    if (member && key !== "sound_url" && typeof value === "string" && isLanLike(value)) {
+      if (out === payload) out = { ...payload };
+      delete out[key];
+      continue;
+    }
+    if (typeof value !== "string" || mediaScheme(value) !== "http") continue;
+    const upgraded = upgradeToHttps(value);
+    if (upgraded === undefined || upgraded === value) continue;
+    if (out === payload) out = { ...payload };
+    out[key] = upgraded;
+  }
+  if ("images" in payload) {
+    if (out === payload) out = { ...payload };
+    delete out.images;
+  }
+  return out;
+}
+
+/** 这台设备上的 App 原样加载 http 的图片、链接铃声，认得 images（登记时报了 httpmedia，见 routes/account.ts DEVICE_FEATURES） */
+export function knowsHttpMedia(device: Pick<Device, "supports">): boolean {
+  return device.supports?.includes("httpmedia") === true;
+}
+
+/**
+ * 这次推送里有没有设备是旧版 App（没报 httpmedia，1.1 (155)）、会和发送方以为的不一样：
+ * 公网的 http 图片、图标给它们换成了 https；局域网的 http 图片、图标它们不显示；链接铃声它们不播；第 2 张起的图它们不显示。
+ * 没有这种设备、或者用不到这些参数时是空的。补发的提醒不再说
+ */
+export function legacyMediaWarnings(params: PushParams, devices: Pick<Device, "supports">[]): string[] {
+  const legacy = devices.filter((device) => !knowsHttpMedia(device)).length;
+  if (legacy === 0) return [];
+  const warnings: string[] = [];
+  // images 推给旧版时整个拿掉，只看 image、icon
+  const http = [params.image, params.icon].filter((u): u is string => u !== undefined && mediaScheme(u) === "http");
+  if (http.some((u) => !isLanLike(u))) {
+    warnings.push(`有 ${legacy} 台设备上是旧版 Pigeon，只加载 https 的图片：公网的 http 图片已为它们换成同一个地址的 https（取不到就不显示）。更新 App 后按 http 原样加载`);
+  }
+  if (http.some((u) => isLanLike(u))) warnings.push(`有 ${legacy} 台设备上是旧版 Pigeon：局域网的 http 图片它们不显示，更新 App 后才显示`);
+  // 不出声的这条本来就不带链接铃声（见 buildPayload），不必说
+  if (params.soundUrl && soundFor(params) !== undefined) {
+    warnings.push(`有 ${legacy} 台设备上是旧版 Pigeon：不播链接铃声，响的是 sound，更新 App 后才播`);
+  }
+  if (params.images) warnings.push(`有 ${legacy} 台设备上是旧版 Pigeon：只显示第一张图，更新 App 后能看到全部`);
+  return warnings;
 }
 
 export interface ShapedParams {
@@ -1364,42 +1895,50 @@ export interface ShapedParams {
 
 /**
  * 推出去之前把参数规整一遍，顺带说明哪里和发送方以为的不一样：
- * - action 只认 none / alert；image、icon 要 https（局域网的 http 例外），soundUrl 要 https 且不太长
+ * - action 只认 none / alert / copy（群里的 copy 成员当 alert）；image、images、icon、soundUrl 要 http 或 https 网址（soundUrl 还不能太长），
+ *   几张图一共最多 MAX_IMAGES 张（见 gatherImages）；群里的 http 地址成员那里只按 https 加载
  * - ttl 换算成到期时刻，最长 30 天；≤ 0 表示不存进历史（没写 isArchive 时）
  * - call 只在出声的通知上有意义；critical 还没拿到 Apple 授权；sound 不是内置铃声（别家常用的铃声名换成最接近的内置铃声）；
  *   群组的 autoCopy 只留复制按钮，局域网 http 图片、soundUrl 只有群主自己的手机用
+ * - badge 要不小于 0 的整数；群组里去掉；个人通道的提醒一句：接收方要在 App 里选这个通道来设图标数字
  * 不改 params 本身，返回新的一份。补发提醒时再走一遍，结果一样（到期时刻按原消息的发出时刻算）
  */
 export function shapeParams(
   input: PushParams,
-  context: { sentAt: number; group: boolean; recipients?: Pick<Account, "prefs">[] },
+  context: {
+    sentAt: number;
+    group: boolean;
+    recipients?: Pick<Account, "prefs">[];
+    /**
+     * badge 按群组算（见 isGroupChannel）：刚建好、还没人加入的群（channel.group）光看人数不算群，
+     * 可 App 里它是群、选不了，badge 也照群组的规矩去掉
+     */
+    badgeGroup?: boolean;
+  },
 ): ShapedParams {
   const params: PushParams = { ...input };
   const warnings: string[] = [];
 
   if (params.action !== undefined) {
     const action = params.action.trim().toLowerCase();
-    if (action === "none" || action === "alert") params.action = action;
+    if (action === "none" || action === "alert" || action === "copy") params.action = action;
     else {
       delete params.action;
-      warnings.push(`action 只认 none（只打开 App）或 alert（打开这条消息并弹出复制、分享），「${input.action}」已忽略`);
+      warnings.push(`action 只认 none（只打开 App）、alert（弹出复制、分享等操作）或 copy（点了就复制好），「${input.action}」已忽略`);
     }
+    // 群里不替成员写剪贴板（同 autoCopy）：成员的 App 当 alert 处理。原样下发，群主自己的手机照常复制
+    if (context.group && params.action === "copy") warnings.push(GROUP_ACTION_COPY);
   }
 
-  checkImage(params, "image", context.group, warnings);
+  gatherImages(params, context.group, warnings);
   checkImage(params, "icon", context.group, warnings);
 
   if (params.soundUrl !== undefined) {
     const raw = params.soundUrl.trim();
-    let ok = false;
-    try {
-      ok = new URL(raw).protocol === "https:";
-    } catch {
-      ok = false;
-    }
-    if (!ok) {
+    // http 也收（家里 Home Assistant 合成的语音多半是局域网的 http）：新版 App 在自己建的通道里原样下载，旧版换成 https（见 payloadForDevice）
+    if (!mediaScheme(raw)) {
       delete params.soundUrl;
-      warnings.push("soundUrl 不是 https 网址，已忽略");
+      warnings.push("soundUrl 不是 http 或 https 网址，已忽略");
     } else if (utf8.encode(raw).length > SOUND_URL_MAX_BYTES) {
       delete params.soundUrl;
       warnings.push(`soundUrl 太长（超过 ${SOUND_URL_MAX_BYTES} 字节），已忽略`);
@@ -1444,6 +1983,20 @@ export function shapeParams(
   }
   if (context.group && params.autoCopy === "1") warnings.push(GROUP_AUTOCOPY);
 
+  // 图标上的数字：只有接收方选了由这个通道设才生效（见 buildPayload）。群组里一律不生效，不往成员手机上带
+  if (params.badge !== undefined && params.badge.trim() !== "") {
+    if (badgeValue(params.badge) === undefined) {
+      delete params.badge;
+      warnings.push(`badge 要写不小于 0 的整数，「${input.badge}」已忽略`);
+    } else if (context.group || context.badgeGroup) {
+      delete params.badge;
+      warnings.push(GROUP_BADGE);
+    } else {
+      params.badge = String(badgeValue(params.badge));
+      warnings.push(BADGE_NEEDS_CHOICE);
+    }
+  } else delete params.badge;
+
   return { params, warnings, ...(expiresAt ? { expiresAt } : {}) };
 }
 
@@ -1462,7 +2015,15 @@ export function reportFields(report: DeliveryReport, ignored: string[] = []): Re
     ...(report.repeatSkipped ? { repeat_skipped: `${report.repeatSkipped}_limit` } : {}),
     // 实时活动开了几个（要了 live 却是 0：接收者都没在手机上打开它，或者被免打扰压低了）
     ...(report.live ? { live: report.live } : {}),
+    // 超过了照常响的额度、这条静默送达（见 pushGate）
+    ...(report.throttled ? { throttled: report.throttled } : {}),
   };
+}
+
+/** 入口按额度要求了静默送达、而且这条真推出去了（没被拒、没被去重压掉、不是撤回）：报告里记上 throttled: "quiet" */
+function markThrottled(report: DeliveryReport, options: DeliverOptions): DeliveryReport {
+  if (options.throttled && !report.rejection && !report.suppressed && !report.retracted) report.throttled = "quiet";
+  return report;
 }
 
 /** 推送一律以群主的身份过检查：群组只接收推送地址和发送令牌推来的消息，没有成员发的 */
@@ -1479,7 +2040,7 @@ export async function deliver(
   incoming: PushParams,
   options: DeliverOptions = {},
 ): Promise<DeliveryReport> {
-  if (!env.SECURITY) return deliverInternal(env, channel, recipients, incoming, options);
+  if (!env.SECURITY) return markThrottled(await deliverInternal(env, channel, recipients, incoming, options), options);
   options = { ...options, credentialScope: options.credentialScope ?? (isGroupChannel(channel) ? "group" : "personal") };
   const accountId = channel.ownerId;
   const context = env.SECURITY_CONTEXT;
@@ -1495,7 +2056,7 @@ export async function deliver(
   // Persist a publication attempt before external delivery. No plaintext, ciphertext or keys enter the audit log.
   await env.SECURITY.audit({ action: "message.publish", outcome: "started", accountId, channelId: channel.id, messageId: incoming.id, contentKind }, context);
   try {
-    const report = await deliverInternal(env, channel, recipients, incoming, options);
+    const report = markThrottled(await deliverInternal(env, channel, recipients, incoming, options), options);
     await env.SECURITY.audit({ action: "message.publish", outcome: report.rejection ? "denied" : "completed", accountId, channelId: channel.id, messageId: report.messageId, contentKind, delivered: report.delivered, status: report.rejection?.status ?? 200 }, context);
     return report;
   } catch (error) {
@@ -1556,8 +2117,13 @@ async function deliverInternal(
   const messageId = incoming.id || `${options.idScope ?? ""}${newId()}`;
   // 规整参数（action、图片地址、链接铃声、ttl、call……），顺带记下和发送方以为的不一样的地方。
   // 补发的提醒也走一遍（结果一样），只是提示不再回给谁
-  const prepared = shapeParams({ ...incoming, id: messageId }, { sentAt, group: channel.memberIds.length > 0, recipients });
+  const prepared = shapeParams(
+    { ...incoming, id: messageId },
+    { sentAt, group: channel.memberIds.length > 0, recipients, badgeGroup: isGroupChannel(channel) },
+  );
   const shaped: PushParams = prepared.params;
+  // 重复提醒的补发不带 badge：它是原消息那时的数，不能把接收方图标上之后推来的新数字盖回去
+  if (options.reminder) delete shaped.badge;
   const expiresAt = prepared.expiresAt;
   // 认领凭据：只有真从这个通道推出去的消息，才认领得了（见 groups.ts）。签不出来（本地没有私钥、
   // 私钥格式不对）就不带 —— 推送照常，认领按旧 App 的过渡规则放行
@@ -1567,7 +2133,12 @@ async function deliverInternal(
   // 过了这个时刻就不再投递 —— 不然过期的验证码在开机时照样弹出来（不带这个头，Apple 最多替它存 30 天）
   if (expiresAt !== undefined) headers["apns-expiration"] = String(Math.floor(expiresAt / 1000));
   const warnings: string[] = options.reminder ? [] : [...prepared.warnings];
-  if (options.throttled) warnings.push(THROTTLED_QUIET);
+  // 旧版 App（没报 httpmedia）收到的和发送方写的不一样：公网的 http 换成了 https、只看第一张图（见 payloadForDevice）
+  if (!options.reminder) warnings.push(...legacyMediaWarnings(shaped, targets.map((t) => t.device)));
+  if (options.throttled) warnings.push(throttledQuiet(pushLimits(env, channel)));
+  // 原始发生时间：只进 payload 的 occurred_at，sent_at 不动（见 occurredAtMillis）
+  const occurredAt = occurredAtMillis(incoming.occurredAt, sentAt);
+  if (occurredAt === null) warnings.push(OCCURRED_AT_IGNORED);
   // 自定义按钮 / 回调地址：把 actions 规整成紧凑写法、验一遍 callback，给出按钮凭据 act_sig（思路同 ack_sig）。
   // 有错（多半来自通道默认值、适配器或监控的推送）就去掉，说明进 warnings。放在量 payload 之前 —— 按钮也占 4KB。
   // 群组不带「回一句」：推送自己带的、通道默认的（withDefaults 已经并进 shaped）一样去掉
@@ -1607,13 +2178,15 @@ async function deliverInternal(
   // 按最终发出去的样子量：免打扰的那一版级别字段不同，两版都量，取大的
   const finish = (payload: Record<string, unknown>): Record<string, unknown> => {
     payload.sent_at = sentAt;
+    if (typeof occurredAt === "number") payload.occurred_at = occurredAt;
     // 放在这里一起量：它也占 payload 的 4KB（约 35 字节）
     if (ackSig) payload.ack_sig = ackSig;
     // 按钮凭据。App 点了要经服务端的按钮时原样带回，服务端据此确认按钮真是这条消息推出去的、没被改过
     if (actSig) payload.act_sig = actSig;
     // 第几次提醒只出现在补发里。它不是推送参数 —— 发送方不能自己冒充「第 5 次提醒」
     if (options.reminder) payload.reminder = String(options.reminder);
-    // 谁发的也不是推送参数：令牌名由服务端按凭据填，发送方冒充不了（sender、sender_id、reply_to 同样不收）
+    // 谁发的也不是推送参数：令牌名由服务端按凭据填，用令牌推的冒充不了别的来源（sender、sender_id、reply_to 同样不收）。
+    // 没用令牌的，适配器和群机器人格式的入口填来源名（见 withSource）
     if (options.from) payload.from = options.from;
     // 同理：体检的 nonce 只有服务端自己的演练会带
     if (options.selftest) payload.selftest = options.selftest;
@@ -1621,12 +2194,15 @@ async function deliverInternal(
     if (expiresAt !== undefined) payload.expires = Math.floor(expiresAt / 1000);
     return payload;
   };
-  // 每个人拿到的三版（原样、critical 降成时效性、静默）都量，取大的
+  // 每个人拿到的几版（原样、critical 降成时效性、静默；有人设过分组设置时还有只因分组设置静默的那两版）都量，取大的
+  const mayRing = Boolean(shaped.group) && anyGroupSettings(recipients);
   const fitted = fitPayload(shaped, (p) =>
     Math.max(
       payloadBytes(finish(buildPayload(p, category, origin))),
       payloadBytes(finish(buildPayload(capCritical(p), category, origin))),
       payloadBytes(finish(buildPayload(applyQuietHours(p), category, origin))),
+      mayRing ? payloadBytes(finish(groupQuietPayload(p, category, origin))) : 0,
+      mayRing ? payloadBytes(finish(groupQuietPayload(capCritical(p), category, origin))) : 0,
     ),
   );
   // 截不动还放不下（密文、超长链接）：一台都不推。推出去也是被 APNs 整条拒掉，
@@ -1635,7 +2211,8 @@ async function deliverInternal(
     return { results: [], delivered: 0, messageId, warnings, rejection: tooLarge(fitted.bytes, shaped) };
   }
   // markdown 放不下是整个拿掉（文字都还在纯文字的正文里），不算内容被截短
-  const cut = fitted.truncated.filter((f) => f !== "markdown");
+  const cut = fitted.truncated.filter((f) => f !== "markdown" && f !== "images");
+  if (fitted.truncated.includes("images")) warnings.push(IMAGES_DROPPED);
   const truncated = cut.length > 0 || Boolean(options.truncated);
   if (fitted.truncated.includes("markdown")) warnings.push(MARKDOWN_DROPPED);
   if (cut.length > 0) {
@@ -1662,24 +2239,52 @@ async function deliverInternal(
     if (truncated) payload.truncated = "1";
     return payload;
   };
-  // 每个人按自己的设置拿一版：免打扰、低于自己设的最低级别的拿静默版本，没授权「紧急」的拿降成时效性的，
-  // 其他人拿原样（见 receivers.ts）。几拨并发推，结果合并
+  // 每个人按自己的设置拿一版：免打扰、低于自己设的最低级别、这个分组免打扰或只静默送达的拿静默版本，
+  // 没授权「紧急」的拿降成时效性的，其他人拿原样（见 receivers.ts）。几拨并发推，结果合并
   if (env.SECURITY) {
     channel = await authorizeDelivery(env, channel, options);
     recipients = await eligibleRecipients(env, channel, recipients);
   }
-  const tiers = splitRecipients(recipients, channel, params.level, { now: Date.now() });
+  // 分组设置按 payload 里的 group 算键（App 收到时照同一个 group 算）。分组名只在密文里的这里没有 group，
+  // 服务端对不上，交给 App 在本机办。没人设过分组设置就不算摘要
+  const groupKey = params.group && anyGroupSettings(recipients) ? await groupSettingKey(channel.id, params.group) : undefined;
+  const tierContext = { now: Date.now(), groupKey };
+  const tiers = splitRecipients(recipients, channel, params.level, tierContext);
+  // 静默的那一拨里，只因为分组设置静默的另推一版：一样静默，另带原本那一版的样子（ring，见 groupQuietPayload）
+  const quietRest: Account[] = [];
+  const groupQuiet: Record<"asis" | "capped", Account[]> = { asis: [], capped: [] };
+  for (const account of tiers.quiet) {
+    const without = groupKey ? groupOnlyTier(account, channel, params.level, tierContext) : undefined;
+    if (without) groupQuiet[without].push(account);
+    else quietRest.push(account);
+  }
+  // 没人拿的那一版不组装
   const batches = [
-    { quiet: false, targets: targetsOf(tiers.asis), payload: stamp(buildPayload(params, category, origin)) },
-    { quiet: false, targets: targetsOf(tiers.capped), payload: stamp(buildPayload(capCritical(params), category, origin)) },
-    { quiet: true, targets: targetsOf(tiers.quiet), payload: stamp(buildPayload(applyQuietHours(params), category, origin)) },
-  ].filter((batch) => batch.targets.length > 0);
+    { quiet: false, targets: targetsOf(tiers.asis), build: () => buildPayload(params, category, origin) },
+    { quiet: false, targets: targetsOf(tiers.capped), build: () => buildPayload(capCritical(params), category, origin) },
+    { quiet: true, targets: targetsOf(quietRest), build: () => buildPayload(applyQuietHours(params), category, origin) },
+    { quiet: true, targets: targetsOf(groupQuiet.asis), build: () => groupQuietPayload(params, category, origin) },
+    { quiet: true, targets: targetsOf(groupQuiet.capped), build: () => groupQuietPayload(capCritical(params), category, origin) },
+  ]
+    .filter((batch) => batch.targets.length > 0)
+    .map(({ quiet, targets, build }) => ({ quiet, targets, payload: stamp(build()) }));
   const outcomes = await Promise.all(
-    batches.map((batch) => fanOut(env, batch.targets, batch.payload, headers)),
+    batches.map((batch) => fanOut(env, batch.targets, batch.payload, headers, channel.ownerId)),
   );
 
   const results = outcomes.flatMap((o) => o.results);
   const delivered = outcomes.reduce((sum, o) => sum + o.delivered, 0);
+  // Apple Watch 自己的推送（见 wrist.ts）：照各块手表的投递方式推，作后备的等 iPhone 报收到。不挡着回应；通知体检不推手表
+  if (!options.selftest) {
+    wristsAfterDelivery(env, {
+      recipients, channelId: channel.id, messageId, sentAt, headers, reminder: options.reminder, defer: options.defer,
+      batches: batches.map((batch, i) => ({
+        payload: batch.payload,
+        targets: batch.targets.map((t) => t.device.token),
+        results: outcomes[i]?.results ?? [],
+      })),
+    });
+  }
   // 离线补收（见 missed.ts）：个人通道推给开着它的设备、APNs 收下了的，另存一份，手机离线漏掉的回到前台再取。
   // 补发的提醒（原消息还存着）、通知体检、发送方关了归档的（isArchive=0，ttl ≤ 0 也是）不存。
   // 回应之前就存好：发送方紧接着撤回时，撤回记号一定写在它后面
@@ -1697,7 +2302,7 @@ async function deliverInternal(
   }
   // 一台都没送到：撤掉刚记下的去重标记。发送方拿到失败会重试，标记留着的话重试被当成重复压掉，告警就丢了
   if (delivered === 0 && outcome.dedupeKey) await releaseDedupe(env, outcome.dedupeKey);
-  // 因接收者开了免打扰（或设了最低级别）而静默送达的设备数。发送方问「为什么没响」时，这是第一个该看的数
+  // 因接收者开了免打扰（或设了最低级别、把这个分组设成免打扰或只静默送达）而静默送达的设备数。发送方问「为什么没响」时，这是第一个该看的数
   const muted = outcomes.reduce((sum, o, i) => sum + (batches[i]?.quiet ? o.delivered : 0), 0);
   const deadByAccount = new Map<string, string[]>();
   for (const o of outcomes) {
@@ -1785,6 +2390,8 @@ async function retract(
   if (!headers["apns-collapse-id"]) {
     warnings.push("id 超过 64 字节：锁屏上的原通知替换不掉，新版 App 的历史里照样会删掉这条");
   }
+  // 撤回推出去的只有「此消息已撤回」（见 retractionPayload），带的 badge 不生效：说一声，不让发送方以为图标改了
+  if (incoming.badge !== undefined && incoming.badge.trim() !== "") warnings.push(RETRACT_BADGE);
   // 撤回不带按钮：群组的「我来处理」、个人通道的「知道了」对它都没有意义
   const payload = buildPayload(params, env.APNS_CATEGORY || "pigeonNotification", originOf(channel));
   payload.sent_at = sentAt;
@@ -1794,6 +2401,8 @@ async function retract(
     return { results: [], delivered: 0, messageId, warnings, retracted: true, rejection: tooLarge(bytes, params) };
   }
   const { results, delivered, deadByAccount } = await fanOut(env, targets, payload, headers);
+  // 收过这条的 Apple Watch 上也撤（见 wrist.ts）
+  wristsAfterRetraction(env, { recipients, phones: targets.map((t) => t.device.token), channelId: channel.id, messageId, payload, headers, defer: options.defer });
   await later(options, () => recordPushOutcome(env, channel.id, deadByAccount, false));
   // 离线补收：存着的那条换成撤回记号（不带内容），离线期间被撤回的，手机取的时候也从历史里删掉。
   // 不看这次送没送到 —— 没送到的更要靠它。到期撤回不写：存着的那份本来就按到期时刻过期（见 missed.ts）
@@ -1863,16 +2472,72 @@ export async function announceAck(
 
 // ── 限流 ────────────────────────────────────────────────────────────
 
-/** 每个通道每分钟照常推几条，与 wrangler.toml 里 RL_PUSH 的 limit 一致。只用来说给人听 */
-export const PUSH_RATE_PER_MINUTE = 60;
+/** 普通通道每分钟照常推几条，与 wrangler.toml 里 RL_PUSH 的 limit 一致。只用来说给人听；各通道实际的数见 pushLimits */
+export const PUSH_RATE_PER_MINUTE = NORMAL_TIER.ring;
 /**
- * 每个通道每分钟最多收几条：超过 PUSH_RATE_PER_MINUTE 之后的静默送达，到这个数才拒收。
+ * 普通通道每分钟最多收几条：超过 PUSH_RATE_PER_MINUTE 之后的静默送达，到这个数才拒收。
  * wrangler.toml 里 RL_PUSH_HARD 的 limit 是两者之差（只在超过软上限之后才数）
  */
-export const PUSH_HARD_PER_MINUTE = 300;
+export const PUSH_HARD_PER_MINUTE = NORMAL_TIER.max;
 
-/** 超过软上限、静默送达的那条推送回给发送方的话 */
-export const THROTTLED_QUIET = `这一分钟推得太多（超过 ${PUSH_RATE_PER_MINUTE} 条）：这条静默送达，不响铃、不亮屏，照样进通知中心和历史`;
+/**
+ * 这个通道每分钟的额度（见 ratelimit.ts 的两档）。burst：真按高频那一档算。
+ * 提示文字、RateLimit-Policy 头、给创建者的提醒都从这里取数 —— 原先写死 60、300，开了高频的通道说的数就不对了
+ */
+export interface PushLimits extends PushTier {
+  burst: boolean;
+  /**
+   * 打开「高频通道」后会是哪一档：个人通道、还没开、部署里也有高频的绑定才有，否则 null。
+   * 被限流时回给发送方的话、给创建者的提醒据此指一下这个开关 —— 短信转发这类正常的高峰，
+   * 不该只被告知「多半是脚本在循环重发」，开关又藏在通道设置里没人找得到
+   */
+  upgrade: PushTier | null;
+}
+
+/**
+ * 按通道算额度。高频（policy.burst）只对个人通道算数：有人加入、变成群组之后照普通通道算 ——
+ * 群里每条推送都响在每个成员的手机上。部署里没有高频的绑定（旧的 wrangler.toml、自建）也照普通通道算，
+ * 说出去的数和实际拦的一致。没有硬上限的绑定时 max 就是 ring：超过就拒收（见 countPush）
+ */
+export function pushLimits(
+  env: Pick<Env, "RL_PUSH_HARD" | "RL_PUSH_BURST" | "RL_PUSH_BURST_HARD">,
+  channel: Channel,
+): PushLimits {
+  const personal = !isGroupChannel(channel);
+  const burstTier = env.RL_PUSH_BURST
+    ? { ring: BURST_TIER.ring, max: env.RL_PUSH_BURST_HARD ? BURST_TIER.max : BURST_TIER.ring }
+    : null;
+  if (channel.policy?.burst === true && personal && burstTier) return { ...burstTier, burst: true, upgrade: null };
+  return {
+    ring: NORMAL_TIER.ring,
+    max: env.RL_PUSH_HARD ? NORMAL_TIER.max : NORMAL_TIER.ring,
+    burst: false,
+    upgrade: personal ? burstTier : null,
+  };
+}
+
+/**
+ * 推送回应头里报给发送方的额度（RateLimit-Policy，见 ratelimit.ts withRateLimit）。
+ * 部署里根本没有 RL_PUSH（本地、没配限流的自建）时谁也不拦，就不报 —— 报了反而让脚本白白放慢
+ */
+export function advertisedLimits(env: Pick<Env, "RL_PUSH">, limits: PushLimits): PushLimits | undefined {
+  return env.RL_PUSH ? limits : undefined;
+}
+
+/** 被限流的是还能打开高频的个人通道：顺带指一下开关（数是打开后的那一档） */
+function upgradeHint(up: PushTier | null | undefined, which: "ring" | "max"): string {
+  if (!up) return "";
+  return which === "ring"
+    ? `。要是短信转发这类正常的高峰，可以在 App 里这个通道的设置中打开「高频通道」：每分钟约 ${up.ring} 条照常响`
+    : `；要是短信转发这类正常的高峰，可以在 App 里这个通道的设置中打开「高频通道」：每分钟最多约 ${up.max} 条`;
+}
+
+/** 超过软上限、静默送达的那条推送回给发送方的话。数是这个通道照常响的额度 */
+export function throttledQuiet(limits: Pick<PushTier, "ring"> & Partial<Pick<PushLimits, "upgrade">>): string {
+  return `这一分钟推得太多（超过约 ${limits.ring} 条）：这条静默送达，不响铃、不亮屏，照样进通知中心和历史${upgradeHint(limits.upgrade, "ring")}`;
+}
+/** 普通通道的那一句 */
+export const THROTTLED_QUIET = throttledQuiet(NORMAL_TIER);
 /**
  * 通道被限流过的标记：有它就不再提醒创建者。一小时后自动过期。
  * 静默送达（soft）和拒收（hard）各记各的：失控的脚本总是先过软上限，共用一个标记的话，
@@ -1885,10 +2550,16 @@ const THROTTLE_HARD_TITLE = "推送太频繁，已暂时拒收";
 const THROTTLE_HARD_BODY = "「%@」一分钟内收到超过 %@ 条推送，多出来的被拒收了。检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复";
 const THROTTLE_SOFT_TITLE = "推送太频繁，多出来的静默送达";
 const THROTTLE_SOFT_BODY = "「%@」一分钟内收到超过 %@ 条推送，多出来的静默送达了（不响铃，照样在历史里）。检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复";
+/**
+ * 还能打开高频的个人通道（见 PushLimits.upgrade）用这两句：先指一下开关，再说查脚本。
+ * 新的键，旧版 App 的目录里没有 —— iOS 找不到键时拿键本身当格式串，显示的就是这句中文
+ */
+const THROTTLE_HARD_BODY_UPGRADE = "「%@」一分钟内收到超过 %@ 条推送，多出来的被拒收了。如果是短信转发这类正常的高峰，可以在这个通道的设置里打开「高频通道」；不然检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复";
+const THROTTLE_SOFT_BODY_UPGRADE = "「%@」一分钟内收到超过 %@ 条推送，多出来的静默送达了（不响铃，照样在历史里）。如果是短信转发这类正常的高峰，可以在这个通道的设置里打开「高频通道」；不然检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复";
 
-export function throttledMessage(channel: Pick<Channel, "name">, hard = false): string {
-  const limit = hard ? PUSH_HARD_PER_MINUTE : PUSH_RATE_PER_MINUTE;
-  return `推送太频繁：「${channel.name}」每分钟最多 ${limit} 条，请一分钟后再试。多半是发送脚本在循环重发`;
+/** 超过硬上限、拒收（429）时回给发送方的话。数是这个通道每分钟最多收的条数（见 pushLimits） */
+export function throttledMessage(channel: Pick<Channel, "name">, limits: Pick<PushTier, "max"> & Partial<Pick<PushLimits, "upgrade">>): string {
+  return `推送太频繁：「${channel.name}」每分钟最多约 ${limits.max} 条，请一分钟后再试。多半是发送脚本在循环重发${upgradeHint(limits.upgrade, "max")}`;
 }
 
 export const KEY_MISS_MESSAGE = "查询不存在的 key 太频繁，请一分钟后再试。先检查推送地址有没有抄错";
@@ -1905,10 +2576,10 @@ export async function allowPush(env: Env, channel: Channel, recipients: Account[
 }
 
 /**
- * 这一条按通道的额度怎么处理：
+ * 这一条按通道的额度怎么处理（数见 pushLimits：普通通道 60 / 300，高频通道 300 / 1200）：
  * - ok    照常推
- * - soft  这一分钟已经超过 60 条：照样送到，但静默（不响、不亮屏，进通知中心和历史），见 DeliverOptions.throttled
- * - hard  超过 300 条：拒收，回 429
+ * - soft  这一分钟已经超过照常响的条数：照样送到，但静默（不响、不亮屏，进通知中心和历史），见 DeliverOptions.throttled
+ * - hard  超过最多收的条数：拒收，回 429
  *
  * 原先第 61 条起一律 429：告警风暴、短信转发一下子涌来几十条时，后面的消息就丢了。
  * 现在多出来的照样留痕、只是不吵；真正失控的循环脚本才拒收。
@@ -1918,15 +2589,26 @@ export async function allowPush(env: Env, channel: Channel, recipients: Account[
 export type PushGate = "ok" | "soft" | "hard";
 
 export async function pushGate(env: Env, channel: Channel, recipients: Account[]): Promise<PushGate> {
-  const gate = await countPush(env, channel.id);
+  const gate = await countPush(env, channel);
   if (gate !== "ok") await noticeThrottled(env, channel, recipients, Date.now(), gate);
   return gate;
 }
 
-/** 只数额度、不提醒创建者：一次请求里推好几条的（Alertmanager 一组告警）从第二条起用它，提醒入口已经给过了 */
-export async function countPush(env: Pick<Env, "RL_PUSH" | "RL_PUSH_HARD">, channelId: string): Promise<PushGate> {
-  if (await allow(env.RL_PUSH, `push:${channelId}`)) return "ok";
-  if (env.RL_PUSH_HARD && (await allow(env.RL_PUSH_HARD, `push:${channelId}`))) return "soft";
+/**
+ * 只数额度、不提醒创建者：一次请求里推好几条的（Alertmanager 一组告警）从第二条起用它，提醒入口已经给过了。
+ * 高频通道数在另两个绑定上（RL_PUSH_BURST、RL_PUSH_BURST_HARD），键一样是 push:{通道 id}
+ */
+export async function countPush(
+  env: Pick<Env, "RL_PUSH" | "RL_PUSH_HARD" | "RL_PUSH_BURST" | "RL_PUSH_BURST_HARD">,
+  channel: Channel,
+): Promise<PushGate> {
+  const burst = pushLimits(env, channel).burst;
+  const ring = burst ? env.RL_PUSH_BURST : env.RL_PUSH;
+  const quiet = burst ? env.RL_PUSH_BURST_HARD : env.RL_PUSH_HARD;
+  // 限流绑定的计数键，不是 KV 的键
+  const counter = `push:${channel.id}`;
+  if (await allow(ring, counter)) return "ok";
+  if (quiet && (await allow(quiet, counter))) return "soft";
   return "hard";
 }
 
@@ -1954,22 +2636,23 @@ export async function noticeThrottled(
     return false;
   }
 
-  // 有了硬上限之后，被拒收的是超过 300 条的；没配硬上限的照旧是超过 60 条
-  const limit = kind === "hard" && env.RL_PUSH_HARD ? PUSH_HARD_PER_MINUTE : PUSH_RATE_PER_MINUTE;
-  const params: PushParams =
-    kind === "soft"
-      ? {
-          title: THROTTLE_SOFT_TITLE,
-          body: `「${channel.name}」一分钟内收到超过 ${PUSH_RATE_PER_MINUTE} 条推送，多出来的静默送达了（不响铃，照样在历史里）。检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复`,
-          id: newId(),
-          loc: { title: [THROTTLE_SOFT_TITLE], body: [THROTTLE_SOFT_BODY, channel.name, String(PUSH_RATE_PER_MINUTE)] },
-        }
-      : {
-          title: THROTTLE_HARD_TITLE,
-          body: `「${channel.name}」一分钟内收到超过 ${limit} 条推送，多出来的被拒收了。检查一下发送脚本是不是在循环重发。这个提醒一小时内不再重复`,
-          id: newId(),
-          loc: { title: [THROTTLE_HARD_TITLE], body: [THROTTLE_HARD_BODY, channel.name, String(limit)] },
-        };
+  // 按这个通道的额度说：静默送达是超过照常响的条数，拒收是超过最多收的条数（没配硬上限的两者相同，见 pushLimits）
+  const limits = pushLimits(env, channel);
+  const limit = kind === "hard" ? limits.max : limits.ring;
+  // 还能打开高频的个人通道：提醒里指一下开关（见 PushLimits.upgrade）
+  const bodyKey = kind === "soft"
+    ? (limits.upgrade ? THROTTLE_SOFT_BODY_UPGRADE : THROTTLE_SOFT_BODY)
+    : (limits.upgrade ? THROTTLE_HARD_BODY_UPGRADE : THROTTLE_HARD_BODY);
+  const title = kind === "soft" ? THROTTLE_SOFT_TITLE : THROTTLE_HARD_TITLE;
+  const args = [channel.name, String(limit)];
+  let next = 0;
+  const params: PushParams = {
+    title,
+    // 键里的两个 %@ 依次换成通道名和条数，和 loc-args 一致。一次扫完原串：通道名里带 %@ 或 $& 也不会串位
+    body: bodyKey.replace(/%@/g, () => args[next++] ?? ""),
+    id: newId(),
+    loc: { title: [title], body: [bodyKey, ...args] },
+  };
   const quiet =
     isMuted(owner, channel.id, now) ||
     Boolean(channel.policy?.quietHours && isQuietNow(channel.policy.quietHours, new Date(now)));
@@ -1998,9 +2681,6 @@ export async function allowKeyMiss(env: Env, request: Request): Promise<boolean>
 
 // ── 批量推送的预算 ──────────────────────────────────────────────────
 
-/** POST /push 一次最多推几个 key */
-export const MAX_BATCH_KEYS = 20;
-
 /**
  * 推给这些人一次，最多要用多少个子请求。Workers 一次调用最多 1000 个，KV 操作和对外的 fetch 都算。
  *
@@ -2017,7 +2697,8 @@ export const SUBREQUESTS_PER_DEVICE = 3;
 export function deliveryCost(recipients: Pick<Account, "devices">[]): number {
   const devices = recipients.reduce((sum, account) => sum + account.devices.length, 0);
   // 登记了实时活动的设备另算（开始、结束各要推一次、删一条令牌）；离线补收另算（只有个人通道）。没有的话都是 0
-  return DELIVERY_OVERHEAD + SUBREQUESTS_PER_DEVICE * devices + liveCost(recipients) + missedCost(recipients);
+  // 替 iPhone 登记了 Apple Watch 的另算（见 wrist.ts）；没有是 0
+  return DELIVERY_OVERHEAD + SUBREQUESTS_PER_DEVICE * devices + liveCost(recipients) + missedCost(recipients) + wristCost(recipients);
 }
 
 /**
@@ -2030,12 +2711,62 @@ export const BATCH_BUDGET = 900;
 /** 查一个通道（key 指针、通道记录、停用标记、推送统计）的读取 */
 const RESOLVE_COST = 4;
 
-export function batchCost(channel: Pick<Channel, "memberIds">, recipients: Pick<Account, "devices">[]): number {
-  return RESOLVE_COST + 1 + channel.memberIds.length + deliveryCost(recipients);
+/**
+ * 一个 key 在一批里最多要用多少个子请求：查通道、每人读一次账号、投递（见 deliveryCost）。
+ * 实时活动那一路只有带 id 的推送才走（开、结束、撤回时结束都按 id 找，见 live.ts liveAfterDelivery、push.ts deliver 的 hadId）：
+ * 给了这次的参数、又没有 id 的，不算它。不给参数的按最坏的算
+ */
+export function batchCost(
+  channel: Pick<Channel, "memberIds">,
+  recipients: Pick<Account, "devices">[],
+  params?: Pick<PushParams, "id">,
+): number {
+  const noLive = params && !params.id ? liveCost(recipients) : 0;
+  return RESOLVE_COST + 1 + channel.memberIds.length + deliveryCost(recipients) - noLive;
 }
 
+/**
+ * 一个个人通道的 key 在一批里最多要多少（见 batchCost）：一个人一台设备，离线补收、实时活动都开着（新版 App 默认都开），
+ * 推的又是带 id 的消息 —— 19 + 设备 3 + 补收 3 + 实时活动 7 = 32。按它定数量上限（900 / 32 = 28），这样：
+ * 每人一台设备的 28 个 key 怎么推都放得下；每人两台、开着补收（31）的，不带 id 的推送也放得下。
+ * 实际开销仍按每个 key 的真实情况逐个算（见 index.ts resolveBatch），放不下时说清楚放得下前几个
+ */
+export const PERSONAL_KEY_COST = 32;
+
+/** 数量上限的保底：原先固定一次 20 个，按预算算出来的不会比它少 */
+export const MIN_BATCH_KEYS = 20;
+
+/**
+ * POST /push 一次最多带几个 key（去重之后数）：按子请求预算算，28 个个人通道。
+ * 群组的 key 按人数和设备数算真实开销，大群占得多，一批放不下时整批拒掉（见 OVER_BUDGET_MESSAGE）。
+ * 想推给一群人，用群组地址：一个地址推到全组，不受这个上限
+ */
+export const MAX_BATCH_KEYS = Math.max(MIN_BATCH_KEYS, Math.floor(BATCH_BUDGET / PERSONAL_KEY_COST));
+
 export const OVER_BUDGET_MESSAGE =
-  `这一批牵涉的人和设备太多，一次推不完（估算的存储读写和推送请求超过 ${BATCH_BUDGET} 个）：请分几批发送，每批少带几个群组的 key`;
+  `这一批牵涉的人和设备太多，一次推不完（估算的存储读写和推送请求超过 ${BATCH_BUDGET} 个）：请分几批发送。群组的 key 按人数和设备数算，大群占得多`;
+
+/** 超预算时的说明，带上照这一批的样子一次放得下前几个 */
+export function overBudgetMessage(fit: number): string {
+  return fit > 0 ? `${OVER_BUDGET_MESSAGE}；照这一批的样子，一次放得下前 ${fit} 个` : OVER_BUDGET_MESSAGE;
+}
+
+// ── 来源：通知上的「来自」 ──────────────────────────────────────────
+
+/** 来源名最多这么长：和发送令牌的名字一样（tokens.ts TOKEN_NAME_MAX），App 也按这个长度显示 */
+const SOURCE_MAX_CHARS = 20;
+
+/**
+ * 适配器、群机器人格式这类入口推来的：通知上写「来自：Uptime Kuma」（payload 的 from，App 显示在副标题和卡片上）。
+ * 用发送令牌推的以令牌名为准 —— 令牌名是通道创建者自己起的，比服务名更具体。
+ * 来源名由服务端按入口定（适配器的 source），或者取请求里写明的发送方名字（群机器人格式的 username）：
+ * 去掉控制字符、截到 20 个字，同令牌名的规矩
+ */
+export function withSource<T extends { from?: string }>(options: T, source?: string): T {
+  if (options.from) return options;
+  const name = source?.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  return name ? { ...options, from: Array.from(name).slice(0, SOURCE_MAX_CHARS).join("").trim() } : options;
+}
 
 // ── 重复提醒 ────────────────────────────────────────────────────────
 
@@ -2309,6 +3040,10 @@ export interface ReminderReport {
 export async function runReminders(raw: Env, now: number = Date.now()): Promise<ReminderReport> {
   const meter = meteredEnv(raw);
   const env = meter.env;
+  // 推 Apple Watch 的那一份在后台做（作后备的 20 秒后才推，见 wrist.ts），用的子请求这时还没数进 meter：
+  // 先记在账上，免得这一轮把额度先花光、手表那一份到时候超额推不出去（偏保守：做完之后 meter 又数一遍）
+  let wristReserved = 0;
+  const used = (): number => meter.used() + wristReserved;
   const report: ReminderReport = { sent: 0, retrying: 0, stopped: 0, deferred: 0, errors: 0, expired: 0, expiryDeferred: 0, kvOps: 0, fetches: 0 };
   const due = (await listEntries<RepeatMeta>(env, REPEAT))
     .filter((entry) => !(typeof entry.metadata?.nextAt === "number" && now < entry.metadata.nextAt))
@@ -2317,7 +3052,7 @@ export async function runReminders(raw: Env, now: number = Date.now()): Promise<
 
   for (let i = 0; i < due.length; i++) {
     const { name } = due[i] as { name: string };
-    if (meter.used() >= REMINDER_SOFT_LIMIT) {
+    if (used() >= REMINDER_SOFT_LIMIT) {
       report.deferred += due.length - i;
       break;
     }
@@ -2340,16 +3075,17 @@ export async function runReminders(raw: Env, now: number = Date.now()): Promise<
       // 读这群人的账号、再推一遍，这一轮还够不够。第一条例外：单独一条就超过上限的（人多、设备多），
       // 永远等不到够的那一轮 —— 让它在一轮开头推，推得出去多少算多少
       const first = report.sent === 0;
-      if (!first && meter.used() + 1 + channel.memberIds.length > REMINDER_LIMIT) {
+      if (!first && used() + 1 + channel.memberIds.length > REMINDER_LIMIT) {
         report.deferred += due.length - i;
         break;
       }
       const recipients = await recipientsOf(env, channel);
       // 收尾三次：查占位、写回（或删掉）、腾占位
-      if (!first && meter.used() + deliveryCost(recipients) + 3 > REMINDER_LIMIT) {
+      if (!first && used() + deliveryCost(recipients) + 3 > REMINDER_LIMIT) {
         report.deferred += due.length - i;
         break;
       }
+      wristReserved += wristCost(recipients);
 
       const count = record.count + 1;
       const delivery = await deliver(env, channel, recipients, record.params, {
@@ -2391,10 +3127,10 @@ export async function runReminders(raw: Env, now: number = Date.now()): Promise<
     }
   }
   // 同一轮接着做到期撤回，用剩下的额度（见 runExpiries）
-  await runExpiries(env, meter.used, report, now);
+  await runExpiries(env, used, report, now);
   // 再接着做关掉离线补收、移除设备之后的第二遍删除（见 missed.ts deferMissedClear），额度不够就留到下一轮
   try {
-    await runMissedClears(env, meter.used, REMINDER_SOFT_LIMIT, now);
+    await runMissedClears(env, used, REMINDER_SOFT_LIMIT, now);
   } catch (err) {
     report.errors += 1;
     console.error("离线补收的第二遍删除出错", err);

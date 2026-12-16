@@ -27,12 +27,13 @@ import {
   type ReceiptAction,
 } from "../receipts";
 import { allowKeyMiss, buildPayload, pushHeaders, scopedMessageId } from "../push";
+import { said, saidBy, serverMessage } from "../servertext";
 import { pushToDevice } from "../apns";
 import { suspensionRejection } from "../policy";
 import { allow, rateLimited } from "../ratelimit";
 import { displayName } from "../db";
 import { fail, ok, tooMany } from "../respond";
-import { resolveSender, retiredMessage, senderOptions, TOKEN_DISABLED_MESSAGE, tokenIdScope } from "../tokens";
+import { noteOldKeyUse, resolveSender, retiredMessage, senderOptions, TOKEN_DISABLED_MESSAGE, tokenIdScope } from "../tokens";
 import type { Account, Channel, Env, PushParams } from "../types";
 import { readJSON, requireAuth as requireAccountAuth } from "./account";
 
@@ -232,10 +233,14 @@ async function announceAction(
   ok: boolean,
 ): Promise<void> {
   if (env.SECURITY) { channel = await authorizeChannelInteraction(env, channel, env.SECURITY_CONTEXT?.actorId ?? channel.ownerId); }
-  // 措辞和 App 里「谁点过」那一行一致（MessageActionRecord.line）：有状态码写状态码，发不出去写「没送到」
-  const tail = status !== undefined ? String(status) : action.url && !ok ? "没送到" : "已记录";
-  const line = `${by} 点了「${action.label}」· ${tail}`;
-  const params: PushParams = { title: line, body: "一条消息", level: "passive", id: messageId };
+  // 措辞和 App 里「谁点过」那一行一致（MessageActionRecord.line）：有状态码写状态码，发不出去写「没送到」，
+  // 记下了的（没有地址、只回报的按钮）不加尾巴 —— App 里那一行本来就不写「已记录」。
+  // 标题带本地化的键，App 按自己的语言显示；标题就是键填好参数，旧版 App 查不到键时显示的也是它。
+  // 没起名字的成员（「成员·a1b2」）换成「成员·%@」开头的键，「成员」跟着翻译（见 saidBy）
+  const title = status !== undefined
+    ? saidBy("%@ 点了「%@」· %@", by, action.label, String(status))
+    : action.url && !ok ? saidBy("%@ 点了「%@」· 没送到", by, action.label) : saidBy("%@ 点了「%@」", by, action.label);
+  const params: PushParams = { ...serverMessage(title, said("一条消息")), level: "passive", id: messageId };
   const payload = buildPayload(params, env.APNS_CATEGORY || "pigeonNotification", { id: channel.id, name: channel.name });
   // NSE 看到这个字段，就去历史里把这件事折进原消息，而不是另存一条（和 ack_by 同一套，见 NotificationService）
   payload.action_by = by;
@@ -323,11 +328,13 @@ export async function handleReceipt(
   if (!resolved) {
     // 和推送共用「查不存在的 key」的按 IP 限流：回执接口不该成了另一个挨个试 key 的口子
     if (!(await allowKeyMiss(env, request))) return rateLimited("查询不存在的 key 太频繁了，请过一分钟再试");
-    const gone = await retiredMessage(env, key, request, "回执查询");
+    const gone = await retiredMessage(env, key, request, "/{key}/receipt");
     if (gone) return fail(410, gone);
     return fail(404, "这个 key 不存在");
   }
   if (resolved.token?.disabled) return fail(403, TOKEN_DISABLED_MESSAGE);
+  // 还在「再用 7 天」里的旧地址：照常查，提醒创建者（见 tokens.ts noteOldKeyUse）
+  await noteOldKeyUse(env, resolved, request, "/{key}/receipt");
   const channelId = resolved.channel.id;
   // 令牌只查得到自己推的消息的回执：它推的消息 id 都在它自己的地盘里（见 tokens.ts tokenIdScope）。
   // 带原来的 id、或者推送响应里加过前缀的 id 都行；别的来源的消息 id 落不进来，谁认领、回了什么看不到

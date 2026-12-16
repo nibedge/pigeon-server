@@ -46,7 +46,8 @@ test("both privacy languages disclose actual local retention separately from unc
       assert.match(body, /阿里巴巴云计算（北京）有限公司/);
       assert.match(body, /阿里云计算有限公司/);
       assert.match(body, /14/);
-      assert.doesNotMatch(body, /30 days.*backup|备份最多保存30天/);
+      // 只看同一句话里：别的段落（Apple 的「up to 30 days」、头像「不进 iCloud 和电脑备份」）挨在一行上不算
+      assert.doesNotMatch(body, /30 days[^.<]*backup|backups?[^.<]*30 days|备份最多保存30天/i);
     }
     assert.match(english, /We have not yet confirmed.*retention periods/);
     assert.match(english, /telecommunications operator/);
@@ -78,6 +79,24 @@ test("docs and section links keep mainland destinations and explicitly label ext
         assert.match(body, /href="\/privacy"/);
       }
     }
+  } finally { f.close(); }
+});
+
+// 大陆服务和国际服务跑同一套代码：消息分组设置（prefs.groups 的摘要）、换下的地址和「旧地址再用 7 天」在这里同样存，
+// 政策要写到；手表登记大陆服务不收（src/routes/account.ts addWrist），政策照实说不存
+test("both privacy languages disclose group-setting digests, replaced-URL records and the 7-day grace, and that watch registration is not accepted", async () => {
+  const f = fixture();
+  try {
+    const chinese = await (await worker.fetch(new Request("https://pigeon.fhr.cool/privacy"), f.env)).text();
+    const english = await (await worker.fetch(new Request("https://pigeon.fhr.cool/en/privacy"), f.env)).text();
+    assert.match(chinese, /分组名的摘要（不保存分组名本身）/);
+    assert.match(chinese, /SHA-256 摘要另行记录/);
+    assert.match(chinese, /「旧地址再用 7 天」/);
+    assert.match(chinese, /暂不接收 Apple Watch 的单独推送登记/);
+    assert.match(english, /only a digest of the group name is stored/);
+    assert.match(english, /recorded only as a SHA-256 hash/);
+    assert.match(english, /Keep Old URL for 7 Days/);
+    assert.match(english, /does not yet accept separate push registration for Apple Watch/);
   } finally { f.close(); }
 });
 

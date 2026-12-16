@@ -34,9 +34,11 @@ const LEVEL_KEYS = ["severity", "priority", "level", "urgency"];
 
 /**
  * 看起来是凭据的字段：值不能出现在推送里。别家推送服务的 token、签名，发送方顺手带过来的密码……
- * 推送会落到每个接收者的手机上、进通知中心，凭据一旦推出去就收不回来
+ * 推送会落到每个接收者的手机上、进通知中心，凭据一旦推出去就收不回来。
+ * 推送 key（device_key、device_keys）也算：顶层的在解析请求体时就摘掉了，嵌套在对象、数组里的在这里跳过 ——
+ * 群组的 key 推出去，每个成员都能拿它往这个只收不发的群里推
  */
-const SECRET_KEY = /(token|secret|password|passwd|pwd|sign|signature|auth|cookie|session|credential|api_?key|access_?key|private)/i;
+const SECRET_KEY = /(token|secret|password|passwd|pwd|sign|signature|auth|cookie|session|credential|api_?key|access_?key|private|device_?keys?)/i;
 
 /** 最多排这么多个字段进正文 */
 export const MAX_FIELDS = 6;

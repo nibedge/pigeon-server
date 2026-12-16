@@ -1,29 +1,20 @@
-import { explainFailures } from "../apns";
 import { BodyTooLarge, readBodyText } from "../body";
-import { hasInlineMarkdown } from "../compat/text";
-import { contentRejection } from "../contentfilter";
-import { plaintextRejection, suspensionRejection } from "../policy";
-import {
-  allowKeyMiss,
-  pushGate,
-  deliver,
-  hasContent,
-  KEY_MISS_MESSAGE,
-  paramsFromJson,
-  REPEAT_MAX_MINUTES,
-  throttledMessage,
-  withDefaults,
-} from "../push";
-import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal, TOKEN_DISABLED_MESSAGE, type Sender } from "../tokens";
+import { INSTRUCTIONS, runTool, toolsFor, type ToolOutcome } from "../mcptools";
+import { suspensionRejection } from "../policy";
+import { allowKeyMiss, KEY_MISS_MESSAGE } from "../push";
+import { noteOldKeyUse, resolveSender, retiredMessage, TOKEN_DISABLED_MESSAGE, type Sender } from "../tokens";
 import { VERSION } from "./misc";
-import type { Channel, Env, PushParams } from "../types";
+import type { Env } from "../types";
 
 /**
- * MCP（Model Context Protocol）入口：POST /mcp/{key}，让 AI 助手、编码助手自己推通知。
+ * MCP（Model Context Protocol）入口：POST /mcp/{key}，让 AI 助手、编码助手自己推通知、在手机上问一句。
  *
- * 只做最小的一块：一个 notify 工具，参数同推送接口，推送走 deliver —— 去重、免打扰、重复提醒、限流、
- * 只收加密、群组违禁词，和别的入口一模一样。无状态：不发会话 id、不开 SSE 流，每个请求自带一切，
- * 回一个 application/json 的 JSON-RPC 响应。
+ * 这个文件只管协议：握手、版本、头和请求体对不对得上、JSON-RPC 的回话。工具在 mcptools.ts：
+ * notify（推一条）、ask（问一句，个人通道）、check（查回应）、retract（撤回）、resolve（了结）。
+ * 推送走 deliver —— 去重、免打扰、重复提醒、限流、只收加密、群组违禁词，和别的入口一模一样。
+ * 无状态：不发会话 id、不开 SSE 流，每个请求自带一切，回一个 application/json 的 JSON-RPC 响应。
+ * 新一代协议的异步任务（tasks）不做：ask 最多等 45 秒（大陆部署 25 秒），等不到交回 id，由 AI 过会儿用 check 查 ——
+ * 无状态的服务端要做任务，得另存任务状态、实现一整套 tasks/* 方法，换来的只是少调一次 check。
  *
  * 两代协议都认（2026-09 的现状：客户端新旧并存）：
  *   新一代（2026-07-28 起）：没有 initialize 握手，每个请求在 params._meta 里带协议版本和客户端能力，
@@ -60,59 +51,6 @@ const UNSUPPORTED_VERSION = -32022;
  * 用 HTTP 状态码的负数，一眼看得出是哪一类
  */
 const appError = (status: number) => -status;
-
-/** 给 AI 看的使用说明：什么时候推、怎么写、同一件事怎么收尾 */
-export const INSTRUCTIONS = [
-  "用 notify 把一条通知推到用户手机上的 Pigeon App。",
-  "适合：一项较长的任务做完了、失败了、卡住需要用户回来决定时，各推一条；别为每个小步骤都推。",
-  "title 写一句话结论（锁屏上只显示一行），body 写要点和下一步；可以带 url 让用户点开看详情。",
-  "同一件事用同一个 id：再推会原地替换旧通知；事情了结时带同一个 id、status=resolved 再推一次。",
-  "level=timeSensitive 会穿过专注模式，只在真的需要用户马上看时用；repeat 会每隔几分钟再提醒，直到用户点「知道了」。",
-  "内容以明文经过 Pigeon 服务器，别放密码、密钥之类的机密。",
-].join("\n");
-
-/** notify 工具的定义。参数名、取值和推送接口一致 */
-export const NOTIFY_TOOL = {
-  name: "notify",
-  title: "推送到手机",
-  description:
-    "把一条通知推到用户手机上的 Pigeon App。任务完成、失败、需要用户介入时使用。同一件事用同一个 id：再推会替换旧通知，事情了结时带同一个 id 和 status=resolved 再推一次。内容以明文经过服务器。",
-  inputSchema: {
-    type: "object",
-    properties: {
-      title: { type: "string", description: "标题：一句话结论，锁屏上只显示一行" },
-      body: { type: "string", description: "正文：要点和下一步，支持加粗、链接这类简单 Markdown" },
-      level: {
-        type: "string",
-        enum: ["passive", "active", "timeSensitive"],
-        description: "提醒强度：passive 静默送达；active 普通（默认）；timeSensitive 穿过专注模式，只在需要马上看时用",
-      },
-      url: { type: "string", description: "点通知打开的链接，比如 PR、构建日志、文档" },
-      id: { type: "string", description: "同一件事的标识（64 字节以内）。同 id 的新通知原地替换旧的" },
-      status: {
-        type: "string",
-        enum: ["firing", "resolved"],
-        description: "firing 进行中；resolved 已了结（带同一个 id），重复提醒随之停下",
-      },
-      repeat: {
-        type: "integer",
-        minimum: 0,
-        maximum: REPEAT_MAX_MINUTES,
-        description: "每隔几分钟再提醒一次（5–60），直到用户点「知道了」，最长一小时。0 或不给 = 不重复",
-      },
-    },
-    additionalProperties: false,
-  },
-  annotations: {
-    title: "推送到手机",
-    readOnlyHint: false,
-    destructiveHint: false,
-    idempotentHint: false,
-    openWorldHint: true,
-  },
-};
-
-const NOTIFY_FIELDS = ["title", "body", "level", "url", "id", "status", "repeat"] as const;
 
 // ── 回话 ────────────────────────────────────────────────────────────
 
@@ -225,6 +163,8 @@ export async function handleMcp(request: Request, env: Env, url: URL, pathKey: s
   if (suspended) return rpcError(403, id, appError(403), suspended);
   // 停用的令牌连握手都不接：配置里这个地址已经用不了，早点让人知道。每分钟上限和用量只在真推的时候算
   if (resolved.token?.disabled) return rpcError(403, id, appError(403), TOKEN_DISABLED_MESSAGE);
+  // 还在「再用 7 天」里的旧地址：照常用，提醒创建者（见 tokens.ts noteOldKeyUse）
+  await noteOldKeyUse(env, resolved, request, "MCP");
 
   const params = isObject(msg.params) ? msg.params : {};
   const meta = isObject(params._meta) ? params._meta : {};
@@ -283,8 +223,8 @@ async function modern(
     case "ping":
       return stamp({});
     case "tools/list":
-      // 工具对谁都一样：可以公共缓存
-      return stamp({ tools: [NOTIFY_TOOL], ttlMs: 3_600_000, cacheScope: "public" });
+      // 工具对谁都一样（只随这台服务端是不是大陆部署变）：可以公共缓存
+      return stamp({ tools: toolsFor(env), ttlMs: 3_600_000, cacheScope: "public" });
     case "tools/call": {
       const outcome = await callTool(request, env, params, resolved);
       if ("error" in outcome) return rpcError(200, id, outcome.error.code, outcome.error.message);
@@ -331,7 +271,7 @@ async function legacy(
     case "ping":
       return rpc(200, { id, result: {} });
     case "tools/list":
-      return rpc(200, { id, result: { tools: [NOTIFY_TOOL] } });
+      return rpc(200, { id, result: { tools: toolsFor(env) } });
     case "tools/call": {
       const outcome = await callTool(request, env, params, resolved);
       if ("error" in outcome) return rpcError(200, id, outcome.error.code, outcome.error.message);
@@ -342,94 +282,15 @@ async function legacy(
   }
 }
 
-// ── notify ──────────────────────────────────────────────────────────
+// ── 工具调用：交给 mcptools.ts ───────────────────────────────────────
 
 type Resolved = Sender;
 
-type ToolOutcome =
-  | { result: Record<string, unknown> }
-  | { error: { code: number; message: string } };
-
-/** 工具执行出错：放在结果里（isError），让 AI 看得到原因、自己改了再试 */
-function toolError(text: string): ToolOutcome {
-  return { result: { content: [{ type: "text", text }], isError: true } };
-}
-
-/** notify 的参数 → 推送参数。校验失败返回中文原因 */
-export function notifyParams(args: Record<string, unknown>): { params: PushParams } | { problem: string } {
-  const unknown = Object.keys(args).filter((k) => !(NOTIFY_FIELDS as readonly string[]).includes(k));
-  if (unknown.length) return { problem: `不认识的参数：${unknown.join("、")}。notify 只收 ${NOTIFY_FIELDS.join("、")}` };
-  for (const field of ["title", "body", "url", "id"] as const) {
-    if (args[field] !== undefined && typeof args[field] !== "string") return { problem: `${field} 要是字符串` };
-  }
-  if (!args.title && !args.body) return { problem: "title 和 body 至少给一个" };
-  if (args.level !== undefined && !["passive", "active", "timeSensitive"].includes(String(args.level))) {
-    return { problem: "level 只能是 passive、active、timeSensitive" };
-  }
-  if (args.status !== undefined && !["firing", "resolved"].includes(String(args.status))) {
-    return { problem: "status 只能是 firing 或 resolved" };
-  }
-  if (args.repeat !== undefined) {
-    const n = Number(args.repeat);
-    if (!Number.isInteger(n) || n < 0 || n > REPEAT_MAX_MINUTES) return { problem: `repeat 是 0–${REPEAT_MAX_MINUTES} 的整数（分钟）` };
-  }
-  if (typeof args.url === "string" && args.url && !/^https?:\/\//i.test(args.url)) return { problem: "url 要以 http:// 或 https:// 开头" };
-  const picked = Object.fromEntries(NOTIFY_FIELDS.filter((f) => args[f] !== undefined && args[f] !== "").map((f) => [f, args[f]]));
-  // repeat 0 = 不重复：参数里不带
-  if (picked.repeat !== undefined && Number(picked.repeat) === 0) delete picked.repeat;
-  // 正文说好了支持加粗、链接：带着这类记号的按 Markdown 推，锁屏上是去掉记号的纯文字，App 里按格式显示
-  if (typeof picked.body === "string" && hasInlineMarkdown(picked.body)) {
-    picked.markdown = picked.body;
-    delete picked.body;
-  }
-  return { params: paramsFromJson(picked) };
-}
-
 async function callTool(request: Request, env: Env, params: Record<string, unknown>, resolved: Resolved): Promise<ToolOutcome> {
-  if (params.name !== "notify") {
-    return { error: { code: INVALID_PARAMS, message: `Unknown tool: ${String(params.name)}（只有 notify）` } };
-  }
   const args = isObject(params.arguments) ? params.arguments : {};
-  const checked = notifyParams(args);
-  if ("problem" in checked) return toolError(checked.problem);
-  return push(request, env, resolved, checked.params);
-}
-
-async function push(request: Request, env: Env, resolved: Resolved, own: PushParams): Promise<ToolOutcome> {
-  const { channel, recipients } = resolved;
-  const refused = await senderRefusal(env, resolved);
-  if (refused) return toolError(refused.message);
-  // 超过软上限的照收、静默送达（见 push.ts pushGate）
-  const gate = await pushGate(env, channel, recipients);
-  if (gate === "hard") return toolError(throttledMessage(channel, Boolean(env.RL_PUSH_HARD)));
-  // 用发送令牌推的：按令牌的级别上限收一收
-  const limited = limitToToken(withDefaults(channel, own), resolved.token);
-  const params = limited.params;
-  if (!hasContent(params)) return toolError("没有内容可推：title 和 body 至少给一个");
-  const rejection = plaintextRejection(channel as Channel, params, own);
-  if (rejection) return toolError(`${rejection}。MCP 发来的是明文，这个通道用不了 MCP`);
-  const blocked = await contentRejection(env, channel, params);
-  if (blocked) return toolError(blocked);
-
-  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
-  const warnings = [...limited.warnings, ...(report.warnings ?? [])];
-  if (report.rejection) return toolError(report.rejection.message);
-  const structured: Record<string, unknown> = {
-    id: report.messageId,
-    delivered: report.delivered,
-    devices: report.results.length,
-    channel: channel.name,
-    ...(report.suppressed ? { suppressed: "duplicate" } : {}),
-    ...(report.repeat ? { repeat: report.repeat } : {}),
-    ...(warnings.length ? { warnings } : {}),
-  };
-  const tail = warnings.length ? `\n提示：${warnings.join("；")}` : "";
-  if (report.suppressed) {
-    return { result: { content: [{ type: "text", text: `和刚才那条一模一样，已按去重合并，没有再推一次。${tail}` }], structuredContent: structured } };
+  const outcome = typeof params.name === "string" ? await runTool(params.name, request, env, args, resolved) : null;
+  if (!outcome) {
+    return { error: { code: INVALID_PARAMS, message: `Unknown tool: ${String(params.name)}（有 notify、ask、check、retract、resolve）` } };
   }
-  if (report.results.length === 0) return toolError("这个通道下没有可用设备：请在手机上打开 Pigeon App 重新登记");
-  if (report.delivered === 0) return toolError(explainFailures(report.results).message);
-  const repeatNote = report.repeat ? `；每 ${report.repeat.every} 分钟再提醒一次，直到用户点「知道了」或你带同一个 id 推 status=resolved` : "";
-  const text = `已推送到「${channel.name}」：送达 ${report.delivered}/${report.results.length} 台设备，消息 id：${report.messageId}${repeatNote}。${tail}`;
-  return { result: { content: [{ type: "text", text }], structuredContent: structured } };
+  return outcome;
 }

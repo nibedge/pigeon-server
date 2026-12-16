@@ -9,6 +9,7 @@ import { plaintextRejection, suspensionRejection } from "../policy";
 import {
   allowKeyMiss,
   pushGate,
+  pushLimits,
   deliver,
   hasContent,
   ignoredParams,
@@ -16,9 +17,10 @@ import {
   paramsFromJson,
   throttledMessage,
   withDefaults,
+  withSource,
 } from "../push";
 import { RATE_WINDOW_SECONDS } from "../ratelimit";
-import { limitToToken, resolveSender, retiredMessage, senderOptions, senderRefusal } from "../tokens";
+import { limitToToken, noteOldKeyUse, oldKeyNotes, resolveSender, retiredMessage, senderOptions, senderRefusal } from "../tokens";
 import type { Env, PushParams } from "../types";
 
 /**
@@ -159,13 +161,24 @@ export async function peekRobotBody(request: Request): Promise<{ request: Reques
 }
 
 /** 地址后面拼的 Pigeon 参数：?level=…&repeat=…。别家的 key、access_token、timestamp、sign 不是参数，自然不收 */
-function queryParams(url: URL): PushParams {
+export function queryParams(url: URL): PushParams {
   const entries = [...url.searchParams.entries()].filter(([name]) => !/^(key|access_token|wait|thread_id)$/i.test(name));
   return paramsFromJson(Object.fromEntries(entries));
 }
 
-/** 一条群机器人消息 → 推送参数（还没合上通道默认值） */
-export function robotParams(style: RobotStyle, payload: unknown): { own: PushParams; warnings: string[] } {
+/**
+ * embeds、blocks 风格的请求体里写明的发送方名字（username：发消息的工具给自己起的显示名，比如「Uptime Kuma」）。
+ * 当通知上的「来自」；用发送令牌推的以令牌名为准（见 push.ts withSource）。另两种格式没有这一项
+ */
+function robotSource(style: RobotStyle, payload: unknown): string | undefined {
+  if (style !== "embeds" && style !== "blocks") return undefined;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const name = (payload as Record<string, unknown>).username;
+  return typeof name === "string" && name.trim() ? name : undefined;
+}
+
+/** 一条群机器人消息 → 推送参数（还没合上通道默认值），和写明了的发送方名字 */
+export function robotParams(style: RobotStyle, payload: unknown): { own: PushParams; warnings: string[]; source?: string } {
   const m = robotMessage(style, payload);
   const own: PushParams = {};
   if (m.title) own.title = m.title;
@@ -184,7 +197,8 @@ export function robotParams(style: RobotStyle, payload: unknown): { own: PushPar
   else if (m.icon) own.icon = m.icon;
   // @所有人：发送方明说了人人都得看，升到时效性（专注模式下也提醒）。不升到 critical —— 那要穿透每个人的免打扰
   if (m.mentionAll) own.level = "timeSensitive";
-  return { own, warnings: m.warnings };
+  const source = robotSource(style, payload);
+  return { own, warnings: m.warnings, ...(source ? { source } : {}) };
 }
 
 /**
@@ -196,26 +210,31 @@ async function robotPush(
   env: Env,
   url: URL,
   key: string,
-  parse: () => { own: PushParams; warnings: string[] },
+  parse: () => { own: PushParams; warnings: string[]; source?: string },
   reply: (o: Outcome) => Response,
 ): Promise<Response> {
+  // 给创建者的提醒里写的入口：请求的路径，key 换成 {key}（/{key}、/cgi-bin/webhook/send、/open-apis/bot/v2/hook/{key}……）。
+  // 各种语言都一样的写法，不用翻译（见 tokens.ts sourceOf）。路径里只有 key 和兼容地址本身，没有推送内容
+  const via = key ? url.pathname.split(key).join("{key}") : url.pathname;
   // key 或发送令牌都行（见 tokens.ts）
   const resolved = await resolveSender(env, key);
   if (!resolved) {
     if (!(await allowKeyMiss(env, request))) return reply({ status: 429, message: KEY_MISS_MESSAGE });
     // 换掉的地址、删掉的发送令牌：说清楚是停用了，不让人以为是自己抄错了
-    const gone = await retiredMessage(env, key, request, "群机器人格式");
+    const gone = await retiredMessage(env, key, request, via);
     if (gone) return reply({ status: 410, message: gone });
     return reply({ status: 404, message: "这个 key 不存在：检查地址里的 key 有没有抄错（在 Pigeon App 的通道设置里复制）" });
   }
   const { channel, recipients } = resolved;
+  // 还在「再用 7 天」里的旧地址：照常推，提醒创建者（见 tokens.ts noteOldKeyUse）
+  await noteOldKeyUse(env, resolved, request, via);
   const suspended = suspensionRejection(channel);
   if (suspended) return reply({ status: 403, message: suspended });
   const refused = await senderRefusal(env, resolved);
   if (refused) return reply(refused);
   // 超过软上限的照收、静默送达（见 push.ts pushGate）
   const gate = await pushGate(env, channel, recipients);
-  if (gate === "hard") return reply({ status: 429, message: throttledMessage(channel, Boolean(env.RL_PUSH_HARD)) });
+  if (gate === "hard") return reply({ status: 429, message: throttledMessage(channel, pushLimits(env, channel)) });
 
   const parsed = parse();
   const fromQuery = queryParams(url);
@@ -232,8 +251,20 @@ async function robotPush(
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return reply({ status: 400, message: blocked });
 
-  const report = await deliver(env, channel, recipients, params, { ...senderOptions(resolved.token, channel), ...(gate === "soft" ? { throttled: true } : {}) });
-  const warnings = [...parsed.warnings, ...limited.warnings, ...(report.warnings ?? [])];
+  // 请求体里写明了发送方名字的，通知上写「来自：{名字}」；用发送令牌推的写令牌名
+  const sender = senderOptions(resolved.token, channel);
+  const options = withSource(sender, parsed.source);
+  // 写明的名字在群组里每个成员都看得到：和标题正文一样过违禁词表（只管有成员的群，见 contentfilter.ts）
+  if (options.from && options.from !== sender.from) {
+    const blockedName = await contentRejection(env, channel, { title: options.from });
+    if (blockedName) return reply({ status: 400, message: blockedName });
+  }
+  const report = await deliver(env, channel, recipients, params, {
+    ...options,
+    ...(gate === "soft" ? { throttled: true } : {}),
+  });
+  // 用还在「再用 7 天」里的旧地址推的：回应里提示几天后停用（同路径式，见 tokens.ts oldKeyNotes）
+  const warnings = [...parsed.warnings, ...limited.warnings, ...oldKeyNotes(resolved), ...(report.warnings ?? [])];
   // 不生效的参数只看地址上拼的：消息里读出来的 markdown 是我们自己放的
   const ignored = ignoredParams(fromQuery);
   const common = { id: report.messageId, warnings, ignored, channelId: channel.id };
@@ -260,7 +291,7 @@ export function handleRobotPush(request: Request, env: Env, url: URL, key: strin
 }
 
 /** 兼容地址 → 回话的格式和 key；认不出的地址返回 null */
-function mirrorRoute(url: URL, segments: string[]): { style: RobotStyle; key: string | undefined } | null {
+export function mirrorRoute(url: URL, segments: string[]): { style: RobotStyle; key: string | undefined } | null {
   const [head, ...rest] = segments;
   switch (head) {
     case "cgi-bin":
@@ -298,7 +329,7 @@ function plainStyle(style: RobotStyle, payload: unknown): RobotStyle | null {
 }
 
 /** 兼容地址上的请求体：JSON；也认表单里装着 JSON 的（payload、payload_json 字段） */
-async function mirrorPayload(request: Request): Promise<unknown> {
+export async function mirrorPayload(request: Request): Promise<unknown> {
   const raw = await readBody(request, MAX_HOOK_BODY_BYTES);
   const type = (request.headers.get("content-type") ?? "").toLowerCase();
   if (type.includes("multipart/form-data")) {
@@ -343,18 +374,23 @@ export async function handleRobotMirror(request: Request, env: Env, url: URL, se
     return reply({ status: 400, message: "请求体不是合法的 JSON" });
   }
   const key = route.key;
-  const parse = (): { own: PushParams; warnings: string[] } => {
-    const style = detectRobotStyle(payload) ?? plainStyle(route.style, payload);
-    if (style) return robotParams(style, payload);
-    // 不是任何一种群机器人格式：先当 Pigeon 自己的参数，一样都没有再按通用 JSON 取
-    const native = payload && typeof payload === "object" && !Array.isArray(payload) ? paramsFromJson(payload as Record<string, unknown>) : {};
-    if (native.title || native.body || native.subtitle) return { own: native, warnings: [] };
-    const generic = genericMessage(payload);
-    const own: PushParams = { ...native };
-    if (generic.title) own.title = generic.title;
-    if (generic.body) own.body = generic.body;
-    if (generic.url) own.url ??= generic.url;
-    return { own, warnings: generic.title || generic.body ? ["请求体不是群机器人格式，已按通用 JSON 取了标题和字段"] : [] };
-  };
-  return robotPush(request, env, url, key, parse, reply);
+  return robotPush(request, env, url, key, () => mirrorParams(route.style, payload), reply);
+}
+
+/**
+ * 兼容地址收到的请求体 → 推送参数（还没合上地址上拼的参数和通道默认值）。自建加密中继（relay/）也用它，两边认法一样。
+ * 请求体按它自己的结构认格式；都不像时先按 Pigeon 自己的参数读（title、body……），再不行按通用 JSON 取
+ */
+export function mirrorParams(routeStyle: RobotStyle, payload: unknown): { own: PushParams; warnings: string[]; source?: string } {
+  const style = detectRobotStyle(payload) ?? plainStyle(routeStyle, payload);
+  if (style) return robotParams(style, payload);
+  // 不是任何一种群机器人格式：先当 Pigeon 自己的参数，一样都没有再按通用 JSON 取
+  const native = payload && typeof payload === "object" && !Array.isArray(payload) ? paramsFromJson(payload as Record<string, unknown>) : {};
+  if (native.title || native.body || native.subtitle) return { own: native, warnings: [] };
+  const generic = genericMessage(payload);
+  const own: PushParams = { ...native };
+  if (generic.title) own.title = generic.title;
+  if (generic.body) own.body = generic.body;
+  if (generic.url) own.url ??= generic.url;
+  return { own, warnings: generic.title || generic.body ? ["请求体不是群机器人格式，已按通用 JSON 取了标题和字段"] : [] };
 }

@@ -16,6 +16,7 @@ function statusOf(body: unknown): string {
 export const grafana: Adapter = {
   name: "grafana",
   label: "Grafana",
+  source: "Grafana",
 
   async render(body): Promise<PushParams | null> {
     const status = statusOf(body);

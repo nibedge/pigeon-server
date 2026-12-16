@@ -1,7 +1,8 @@
 import { readBodyText } from "../body";
+import { publicOrigin } from "../entrances";
 import { isLinkPreviewAgent, isPrefetch } from "../preview";
 import { throttledMessage } from "../push";
-import { rateLimited } from "../ratelimit";
+import { RATE_WINDOW_SECONDS, rateLimited } from "../ratelimit";
 import { fail, ok } from "../respond";
 import { recordHeartbeat, recordHeartbeatStart, type HeartbeatOutcome } from "../watch";
 import type { Env } from "../types";
@@ -35,7 +36,8 @@ function isPreview(request: Request): boolean {
 
 function respond(outcome: HeartbeatOutcome, extra: Record<string, unknown> = {}): Response {
   if (!outcome.ok) {
-    if (outcome.reason === "throttled") return rateLimited(throttledMessage(outcome.channel));
+    // 心跳只在超过上限时才算撞上额度（见 watch.ts）：说的是这个通道每分钟最多收几条
+    if (outcome.reason === "throttled") return rateLimited(throttledMessage(outcome.channel, outcome.limits), RATE_WINDOW_SECONDS, outcome.limits);
     return outcome.reason === "suspended" ? fail(403, SUSPENDED) : fail(404, NOT_FOUND);
   }
   // duration_ms：这次运行用了多久（任务开头调过 /start 才有），脚本想记日志可以直接拿
@@ -144,7 +146,7 @@ export async function handleHeartbeat(
   }
 
   if (method !== "POST") {
-    return fail(405, `报告失败请用 POST：curl -fsS -X POST ${url.origin}/hb/${id}/fail，附说明就用 -d "说明"`);
+    return fail(405, `报告失败请用 POST：curl -fsS -X POST ${publicOrigin(url)}/hb/${id}/fail，附说明就用 -d "说明"`);
   }
   const message = await readFailMessage(request, url);
   return respond(await recordHeartbeat(env, id, { failed: true, message }));

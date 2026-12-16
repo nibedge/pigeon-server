@@ -76,6 +76,7 @@ async function expiryNotice(msg: string): Promise<PushParams | null> {
 export const uptimekuma: Adapter = {
   name: "uptimekuma",
   label: "Uptime Kuma",
+  source: "Uptime Kuma",
 
   async render(body): Promise<PushParams | null> {
     const name = str(body, "monitor.name") ?? "监控";

@@ -31,7 +31,10 @@ server {
         proxy_set_header X-Pigeon-Client-IP $remote_addr;
         proxy_set_header X-Pigeon-Client-Port $remote_port;
         proxy_connect_timeout 5s;
-        proxy_read_timeout 30s;
+        # Some answers come only when the work is done, with no bytes before: MCP ask/check wait up to 25 s
+        # for a tap after the question is already on the phone, and /push with up to 500 keys is delivered
+        # synchronously. A shorter timeout turns these into a 504 after the push went out, and clients retry.
+        proxy_read_timeout 60s;
         proxy_send_timeout 30s;
         proxy_request_buffering off;
     }

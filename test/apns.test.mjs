@@ -10,7 +10,7 @@
  *   所以先用 esbuild 打包 src/apns.ts 再 import。见 npm run test:apns。
  */
 import { generateKeyPairSync } from "node:crypto";
-import { explainFailure, explainFailures, probeApns, pushToDevice } from "../.test-build/apns.mjs";
+import { explainFailure, explainFailures, probeApns, pushToDevice, TOPIC_REFUSED, topicAllowed, wristTopic } from "../.test-build/apns.mjs";
 
 let failures = 0;
 function check(label, cond, detail = "") {
@@ -166,6 +166,22 @@ await pushToDevice(
 );
 check("APNS_HOST 覆盖优先于环境推断",
   captured?.url?.startsWith("https://example.invalid/"), captured?.url);
+
+// Apple Watch 自己的推送（见 wrist.ts）：主题由服务端按主 App 的 bundle id 拼，只认清单里的几种
+console.log("\nAPNs 主题清单");
+check("★ 手表的主题 = 主 App 的 bundle id + .watchkitapp", wristTopic(env) === "im.nfo.pigeon.watchkitapp");
+check("清单里有：主 App、手表、实时活动",
+  topicAllowed(env, "im.nfo.pigeon") && topicAllowed(env, "im.nfo.pigeon.watchkitapp") && topicAllowed(env, "im.nfo.pigeon.push-type.liveactivity"));
+check("★ 别的都不认：别家的 App、拼歪的后缀、空的",
+  !topicAllowed(env, "com.example.other") && !topicAllowed(env, "im.nfo.pigeon.watchkitapp.x") && !topicAllowed(env, "im.nfo.pigeon.widget") && !topicAllowed(env, ""));
+check("没配 APNS_TOPIC 时一个都不认", !topicAllowed({ APNS_TOPIC: "" }, "") && !topicAllowed({ APNS_TOPIC: "" }, ".watchkitapp"));
+captured = null;
+const watchPush = await pushToDevice({ ...env, APNS_KEY_ID: "KIDWRIST" }, { token: "e".repeat(64), env: "sandbox" }, { aps: { alert: "手表" } }, { "apns-topic": wristTopic(env) });
+check("★ 推给手表：apns-topic 用手表 App 的", watchPush.status === 200 && captured?.init?.headers?.["apns-topic"] === "im.nfo.pigeon.watchkitapp", JSON.stringify(captured?.init?.headers));
+captured = null;
+const refused = await pushToDevice({ ...env, APNS_KEY_ID: "KIDWRIST" }, { token: "e".repeat(64), env: "sandbox" }, { aps: { alert: "x" } }, { "apns-topic": "com.example.other" });
+check("★ 清单外的主题：不发出去，回 400 TopicNotAllowed", captured === null && refused.status === 400 && refused.reason === TOPIC_REFUSED, JSON.stringify(refused));
+check("这种失败当服务端配置问题（502），不当令牌失效", explainFailure(refused).status === 502, JSON.stringify(explainFailure(refused)));
 
 
 // 失败说给发送方听：原先 APNs 的状态码和英文 reason 原样甩回去，
