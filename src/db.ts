@@ -1,3 +1,5 @@
+import { isGroupChannel, requireGroupIdentity, eligibleRecipients } from "./group-security";
+import { withStorageMutation, rememberRecord, rebaseRecord, refreshRecord, StorageLimitError } from "./mutation";
 import type {
   AccountPrefs,
   AckRecord,
@@ -33,6 +35,8 @@ const CONFIG_MOD_CHANNEL = "config:mod_channel";
 
 /** 群组人数上限（不含创建者）。再多就该用专门的值班告警系统了 */
 export const MAX_MEMBERS = 50;
+export const MAX_ACCOUNT_CHANNELS = 100;
+export const MAX_ACCOUNT_WATCHES = 20;
 /** 邀请码有效期。可以重复使用，但不能永久有效 */
 export const INVITE_TTL_SECONDS = 7 * 24 * 3600;
 /** 认领记录保留一天。告警早就处理完了，再留着只是多存一份「谁在什么时候值班」 */
@@ -141,7 +145,7 @@ export async function getAccount(env: Env, id: string): Promise<Account | null> 
     await migrateAccount(env, raw);
   }
   raw.channelIds ??= [];
-  return raw;
+  return rememberRecord(env, raw);
 }
 
 /**
@@ -164,33 +168,39 @@ async function legacyChannelId(key: string): Promise<string> {
  * **已经配出去的 webhook 地址（key）保持不变。**
  */
 async function migrateAccount(env: Env, raw: StoredAccount): Promise<void> {
-  const ids: string[] = [];
-  for (const legacy of raw.channels ?? []) {
-    const channel: Channel = {
-      id: await legacyChannelId(legacy.key),
-      key: legacy.key,
-      name: legacy.name,
-      icon: legacy.icon,
-      ownerId: raw.id,
-      memberIds: [],
-      defaults: legacy.defaults,
-      policy: legacy.policy,
-      createdAt: legacy.createdAt,
-      count: legacy.count ?? 0,
-      lastPushAt: legacy.lastPushAt,
-    };
-    await putChannel(env, channel);
-    await putKeyPointer(env, channel.key, channel.id);
-    ids.push(channel.id);
-  }
-  raw.channelIds = ids;
-  delete raw.channels;
-  await putAccount(env, raw);
+  return withStorageMutation(env, async () => {
+    const ids: string[] = [];
+    for (const legacy of raw.channels ?? []) {
+      const channel: Channel = {
+        id: await legacyChannelId(legacy.key),
+        key: legacy.key,
+        name: legacy.name,
+        icon: legacy.icon,
+        ownerId: raw.id,
+        memberIds: [],
+        defaults: legacy.defaults,
+        policy: legacy.policy,
+        createdAt: legacy.createdAt,
+        count: legacy.count ?? 0,
+        lastPushAt: legacy.lastPushAt,
+      };
+      await putChannel(env, channel);
+      await putKeyPointer(env, channel.key, channel.id);
+      ids.push(channel.id);
+    }
+    raw.channelIds = ids;
+    delete raw.channels;
+    await putAccount(env, raw);
+  });
 }
 
 export async function putAccount(env: Env, account: Account): Promise<void> {
-  account.updatedAt = Date.now();
-  await env.PIGEON_KV.put(ACCOUNT + account.id, JSON.stringify(account));
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) rebaseRecord(env, account, await env.PIGEON_KV.get<Account>(ACCOUNT + account.id, "json"));
+    account.updatedAt = Date.now();
+    await env.PIGEON_KV.put(ACCOUNT + account.id, JSON.stringify(account));
+    rememberRecord(env, account);
+  });
 }
 
 /** 这次写入是不是撞上了 KV 同一个键每秒最多写一次的上限（KV 抛的是「KV PUT failed: 429 Too Many Requests」） */
@@ -218,41 +228,46 @@ export async function updateAccount<T>(
   mutate: (account: Account) => T,
   write: (result: T) => boolean = () => true,
 ): Promise<{ account: Account; result: T }> {
-  const result = mutate(account);
-  if (!write(result)) return { account, result };
-  try {
-    await putAccount(env, account);
-    return { account, result };
-  } catch (err) {
-    if (!isKvRateLimited(err)) throw err;
-  }
-  await new Promise((resolve) => setTimeout(resolve, KV_WRITE_GAP_MS));
-  const fresh = await getAccount(env, account.id);
-  if (!fresh) throw new Error("账号在写入时不见了");
-  const again = mutate(fresh);
-  if (write(again)) await putAccount(env, fresh);
-  return { account: fresh, result: again };
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getAccount(env, account.id); if (!fresh) throw new Error("Account no longer exists"); refreshRecord(env, account, fresh); }
+    const result = mutate(account);
+    if (!write(result)) return { account, result };
+    try {
+      await putAccount(env, account);
+      return { account, result };
+    } catch (err) {
+      if (!isKvRateLimited(err)) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, KV_WRITE_GAP_MS));
+    const fresh = await getAccount(env, account.id);
+    if (!fresh) throw new Error("账号在写入时不见了");
+    const again = mutate(fresh);
+    if (write(again)) await putAccount(env, fresh);
+    return { account: fresh, result: again };
+  });
 }
 
 export async function createAccount(
   env: Env,
   device: Device,
 ): Promise<{ account: Account; secret: string }> {
-  const secret = newSecret();
-  const now = Date.now();
-  const account: Account = {
-    id: newId(),
-    secretHash: await sha256(secret),
-    devices: [device],
-    channelIds: [],
-    createdAt: now,
-    updatedAt: now,
-  };
-  // 附带一个默认通道 —— 用户装完 App 就该有个能用的地址
-  const channel = await createChannelRecord(env, account.id, "默认", "bell");
-  account.channelIds.push(channel.id);
-  await putAccount(env, account);
-  return { account, secret };
+  return withStorageMutation(env, async () => {
+    const secret = newSecret();
+    const now = Date.now();
+    const account: Account = {
+      id: newId(),
+      secretHash: await sha256(secret),
+      devices: [device],
+      channelIds: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    // 附带一个默认通道 —— 用户装完 App 就该有个能用的地址
+    const channel = await createChannelRecord(env, account.id, "默认", "bell");
+    account.channelIds.push(channel.id);
+    await putAccount(env, account);
+    return { account, secret };
+  });
 }
 
 /**
@@ -330,13 +345,25 @@ export async function getChannel(env: Env, id: string): Promise<Channel | null> 
     channel.suspended = suspension;
     overlaidSuspension.set(channel, suspension);
   }
-  return channel;
+  return rememberRecord(env, channel);
 }
 
 export async function putChannel(env: Env, channel: Channel): Promise<void> {
-  const overlay = overlaidSuspension.get(channel);
-  const record = overlay && channel.suspended === overlay ? { ...channel, suspended: undefined } : channel;
-  await env.PIGEON_KV.put(CHANNEL + channel.id, JSON.stringify(record));
+  return withStorageMutation(env, async () => {
+    const overlay = overlaidSuspension.get(channel);
+    const latest = (env.WITH_MUTATION_LOCK || env.SECURITY) ? await env.PIGEON_KV.get<Channel>(CHANNEL + channel.id, "json") : null;
+    if (env.WITH_MUTATION_LOCK) rebaseRecord(env, channel, latest);
+    if (env.SECURITY) {
+      if (latest && isGroupChannel(latest)) channel.scope = "group";
+      if (isGroupChannel(channel)) {
+        if (!latest || !isGroupChannel(latest)) await requireGroupIdentity(env, channel.ownerId);
+        channel.scope = "group";
+      } else channel.scope = "personal";
+    }
+    const record = overlay && channel.suspended === overlay ? { ...channel, suspended: undefined } : channel;
+    await env.PIGEON_KV.put(CHANNEL + channel.id, JSON.stringify(record));
+    rememberRecord(env, channel);
+  });
 }
 
 async function createChannelRecord(
@@ -346,20 +373,22 @@ async function createChannelRecord(
   icon?: string,
   group = false,
 ): Promise<Channel> {
-  const channel: Channel = {
-    id: newId(),
-    key: newId(),
-    name: name.trim() || "未命名",
-    icon,
-    ownerId,
-    memberIds: [],
-    createdAt: Date.now(),
-    count: 0,
-    ...(group ? { group: true } : {}),
-  };
-  await putChannel(env, channel);
-  await putKeyPointer(env, channel.key, channel.id);
-  return channel;
+  return withStorageMutation(env, async () => {
+    const channel: Channel = {
+      id: newId(),
+      key: newId(),
+      name: name.trim() || "未命名",
+      icon,
+      ownerId,
+      memberIds: [],
+      createdAt: Date.now(),
+      count: 0,
+      ...(group ? { group: true } : {}),
+    };
+    await putChannel(env, channel);
+    await putKeyPointer(env, channel.key, channel.id);
+    return channel;
+  });
 }
 
 export async function addChannel(
@@ -369,10 +398,14 @@ export async function addChannel(
   icon?: string,
   group = false,
 ): Promise<Channel> {
-  const channel = await createChannelRecord(env, account.id, name, icon, group);
-  account.channelIds.push(channel.id);
-  await putAccount(env, account);
-  return channel;
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getAccount(env, account.id); if (!fresh) throw new Error("Account no longer exists"); refreshRecord(env, account, fresh); }
+    if (env.WITH_MUTATION_LOCK && (await listChannels(env, account)).length >= MAX_ACCOUNT_CHANNELS) throw new StorageLimitError("channels", MAX_ACCOUNT_CHANNELS);
+    const channel = await createChannelRecord(env, account.id, name, icon, group);
+    account.channelIds.push(channel.id);
+    await putAccount(env, account);
+    return channel;
+  });
 }
 
 export function roleOf(channel: Channel, accountId: string): "owner" | "member" | null {
@@ -427,7 +460,9 @@ export async function recipientsOf(env: Env, channel: Channel): Promise<Account[
   const accounts = await Promise.all(
     [channel.ownerId, ...channel.memberIds].map((id) => getAccount(env, id)),
   );
-  return accounts.filter((a): a is Account => a !== null);
+  const present = accounts.filter((a): a is Account => a !== null);
+  if (!env.SECURITY) return present;
+  return eligibleRecipients(env, channel, present);
 }
 
 /**
@@ -438,13 +473,16 @@ export async function recipientsOf(env: Env, channel: Channel): Promise<Account[
  * 对告警系统来说，「暂时没换成」远好过「暂时谁都推不进来」。
  */
 export async function rotateKey(env: Env, channel: Channel): Promise<string> {
-  const oldKey = channel.key;
-  const newKey = newId();
-  await putKeyPointer(env, newKey, channel.id);
-  channel.key = newKey;
-  await putChannel(env, channel);
-  await env.PIGEON_KV.delete(KEY + oldKey);
-  return newKey;
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) throw new Error("Channel no longer exists"); refreshRecord(env, channel, fresh); }
+    const oldKey = channel.key;
+    const newKey = newId();
+    await putKeyPointer(env, newKey, channel.id);
+    channel.key = newKey;
+    await putChannel(env, channel);
+    await env.PIGEON_KV.delete(KEY + oldKey);
+    return newKey;
+  });
 }
 
 /**
@@ -459,24 +497,27 @@ export async function deleteChannel(
   channel: Channel,
   options: { watchesDone?: boolean; departing?: string } = {},
 ): Promise<void> {
-  await env.PIGEON_KV.delete(KEY + channel.key);
-  if (!options.watchesDone) await deleteWatchesOf(env, channel.ownerId, channel.id);
-  await env.PIGEON_KV.delete(CHANNEL + channel.id);
-  for (const id of [channel.ownerId, ...channel.memberIds]) {
-    if (id === options.departing) continue;
-    const account = await getAccount(env, id);
-    if (!account) continue;
-    // 同一个成员可能在这人的好几个群里，一次删号里会被连着改几遍：撞上一秒一次的上限就等过这一秒重读再写
-    await updateAccount(env, account, (a) => {
-      a.channelIds = a.channelIds.filter((c) => c !== channel.id);
-      forgetChannel(a, channel.id);
-    });
-  }
-  // 挂在通道 id 上的附属记录一起清掉。放在最后：通道已经没了，这些留着也不起作用。
-  // 回调密钥（cbsec:，见 receipts.ts）没有 TTL，通道删了必须顺手删掉；回执 rcpt: 有 7 天 TTL，交给它自己过期
-  await env.PIGEON_KV.delete(STAT + channel.id);
-  await env.PIGEON_KV.delete(SUSPENDED + channel.id);
-  await env.PIGEON_KV.delete(`cbsec:${channel.id}`);
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) return; refreshRecord(env, channel, fresh); }
+    await env.PIGEON_KV.delete(KEY + channel.key);
+    if (!options.watchesDone) await deleteWatchesOf(env, channel.ownerId, channel.id);
+    await env.PIGEON_KV.delete(CHANNEL + channel.id);
+    for (const id of [channel.ownerId, ...channel.memberIds]) {
+      if (id === options.departing) continue;
+      const account = await getAccount(env, id);
+      if (!account) continue;
+      // 同一个成员可能在这人的好几个群里，一次删号里会被连着改几遍：撞上一秒一次的上限就等过这一秒重读再写
+      await updateAccount(env, account, (a) => {
+        a.channelIds = a.channelIds.filter((c) => c !== channel.id);
+        forgetChannel(a, channel.id);
+      });
+    }
+    // 挂在通道 id 上的附属记录一起清掉。放在最后：通道已经没了，这些留着也不起作用。
+    // 回调密钥（cbsec:，见 receipts.ts）没有 TTL，通道删了必须顺手删掉；回执 rcpt: 有 7 天 TTL，交给它自己过期
+    await env.PIGEON_KV.delete(STAT + channel.id);
+    await env.PIGEON_KV.delete(SUSPENDED + channel.id);
+    await env.PIGEON_KV.delete(`cbsec:${channel.id}`);
+  });
 }
 
 /** 通道离开了这个人的列表：连带清掉他为它设的置顶、免打扰、分组归属、铃声、备注名、图片开关、紧急授权、最低级别和保管的密钥 */
@@ -498,24 +539,42 @@ export function forgetChannel(account: Account, channelId: string): void {
 
 // ── 成员 ────────────────────────────────────────────────────────────
 
+/** Elevating a private channel cannot silently expand old integration credentials. */
+export async function promoteGroupChannel(env: Env, channel: Channel): Promise<void> {
+  if (!env.SECURITY) return;
+  await requireGroupIdentity(env, channel.ownerId);
+  if (isGroupChannel(channel)) { channel.scope = "group"; return; }
+  const { forgetTokens, retireKey } = await import("./tokens");
+  await forgetTokens(env, channel.id);
+  const old = channel.key;
+  await rotateKey(env, channel);
+  await retireKey(env, channel, old);
+  channel.scope = "group";
+  await putChannel(env, channel);
+}
+
 export async function createInvite(
   env: Env,
   channel: Channel,
   createdBy: string,
 ): Promise<Invite> {
-  const now = Date.now();
-  const invite: Invite = {
-    code: newInviteCode(),
-    channelId: channel.id,
-    createdBy,
-    createdAt: now,
-    expiresAt: now + INVITE_TTL_SECONDS * 1000,
-  };
-  // 到期由 KV 自动删除，不留过期邀请的残骸
-  await env.PIGEON_KV.put(INVITE + invite.code, JSON.stringify(invite), {
-    expirationTtl: INVITE_TTL_SECONDS,
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) throw new Error("Channel no longer exists"); refreshRecord(env, channel, fresh); }
+    if (env.SECURITY) { await requireGroupIdentity(env, channel.ownerId, createdBy); if (createdBy !== channel.ownerId) throw new Error("Only owner can invite"); await promoteGroupChannel(env, channel); }
+    const now = Date.now();
+    const invite: Invite = {
+      code: newInviteCode(),
+      channelId: channel.id,
+      createdBy,
+      createdAt: now,
+      expiresAt: now + INVITE_TTL_SECONDS * 1000,
+    };
+    // 到期由 KV 自动删除，不留过期邀请的残骸
+    await env.PIGEON_KV.put(INVITE + invite.code, JSON.stringify(invite), {
+      expirationTtl: INVITE_TTL_SECONDS,
+    });
+    return invite;
   });
-  return invite;
 }
 
 export async function getInvite(env: Env, code: string): Promise<Invite | null> {
@@ -544,20 +603,24 @@ export async function joinChannel(
   channel: Channel,
   account: Account,
 ): Promise<JoinResult> {
-  if (channel.ownerId === account.id) return "owner";
-  const alreadyMember = channel.memberIds.includes(account.id);
-  if (!alreadyMember && channel.memberIds.length >= MAX_MEMBERS) return "full";
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); const person = await getAccount(env, account.id); if (!fresh || !person) throw new Error("Membership target no longer exists"); refreshRecord(env, channel, fresh); refreshRecord(env, account, person); }
+    if (env.SECURITY) { await requireGroupIdentity(env, channel.ownerId, account.id); await promoteGroupChannel(env, channel); }
+    if (channel.ownerId === account.id) return "owner";
+    const alreadyMember = channel.memberIds.includes(account.id);
+    if (!alreadyMember && channel.memberIds.length >= MAX_MEMBERS) return "full";
 
-  if (!account.channelIds.includes(channel.id)) {
-    account.channelIds.push(channel.id);
-    await putAccount(env, account);
-  }
-  // 已经是成员时顺手补齐索引（上面那步），修复任何历史遗留的不一致
-  if (alreadyMember) return "already";
+    if (!account.channelIds.includes(channel.id)) {
+      account.channelIds.push(channel.id);
+      await putAccount(env, account);
+    }
+    // 已经是成员时顺手补齐索引（上面那步），修复任何历史遗留的不一致
+    if (alreadyMember) return "already";
 
-  channel.memberIds.push(account.id);
-  await putChannel(env, channel);
-  return "joined";
+    channel.memberIds.push(account.id);
+    await putChannel(env, channel);
+    return "joined";
+  });
 }
 
 /**
@@ -570,25 +633,31 @@ export async function leaveChannel(
   account: Account,
   options: { departing?: boolean } = {},
 ): Promise<void> {
-  channel.memberIds = channel.memberIds.filter((id) => id !== account.id);
-  await putChannel(env, channel);
-  if (options.departing) return;
-  account.channelIds = account.channelIds.filter((id) => id !== channel.id);
-  forgetChannel(account, channel.id);
-  await putAccount(env, account);
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); const person = await getAccount(env, account.id); if (!fresh || !person) return; refreshRecord(env, channel, fresh); refreshRecord(env, account, person); }
+    channel.memberIds = channel.memberIds.filter((id) => id !== account.id);
+    await putChannel(env, channel);
+    if (options.departing) return;
+    account.channelIds = account.channelIds.filter((id) => id !== channel.id);
+    forgetChannel(account, channel.id);
+    await putAccount(env, account);
+  });
 }
 
 export async function removeMember(env: Env, channel: Channel, memberId: string): Promise<boolean> {
-  if (!channel.memberIds.includes(memberId)) return false;
-  channel.memberIds = channel.memberIds.filter((id) => id !== memberId);
-  await putChannel(env, channel);
-  const member = await getAccount(env, memberId);
-  if (member) {
-    member.channelIds = member.channelIds.filter((id) => id !== channel.id);
-    forgetChannel(member, channel.id);
-    await putAccount(env, member);
-  }
-  return true;
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getChannel(env, channel.id); if (!fresh) return false; refreshRecord(env, channel, fresh); }
+    if (!channel.memberIds.includes(memberId)) return false;
+    channel.memberIds = channel.memberIds.filter((id) => id !== memberId);
+    await putChannel(env, channel);
+    const member = await getAccount(env, memberId);
+    if (member) {
+      member.channelIds = member.channelIds.filter((id) => id !== channel.id);
+      forgetChannel(member, channel.id);
+      await putAccount(env, member);
+    }
+    return true;
+  });
 }
 
 // ── 翻页列键 ────────────────────────────────────────────────────────
@@ -746,19 +815,25 @@ export async function writeWatchState(
   nextDueAt: number,
   now: number = Date.now(),
 ): Promise<StoredWatchState> {
-  const record: StoredWatchState = { ...pickWatchState(watch), kind: watch.kind, nextDueAt, at: now };
-  const { history: _history, ...metadata } = record;
-  await env.PIGEON_KV.put(watchStateKey(watch.kind, watch.id), JSON.stringify(record), { metadata });
-  return record;
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK && ((await isWatchDeleted(env, watch.id)) || !(await readWatchConfig(env, watch.id)))) throw new Error("Watch was deleted during mutation");
+    const record: StoredWatchState = { ...pickWatchState(watch), kind: watch.kind, nextDueAt, at: now };
+    const { history: _history, ...metadata } = record;
+    await env.PIGEON_KV.put(watchStateKey(watch.kind, watch.id), JSON.stringify(record), { metadata });
+    return record;
+  });
 }
 
 /**
  * 编辑后写回配置（状态字段剥掉，照旧只在状态键里）。调用方负责校验和墓碑检查（见 routes/watches.ts）
  */
 export async function putWatchConfig(env: Env, watch: Watch): Promise<Watch> {
-  const config = watchConfig(watch);
-  await env.PIGEON_KV.put(WATCH + config.id, JSON.stringify(config));
-  return config;
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK && ((await isWatchDeleted(env, watch.id)) || !(await readWatchConfig(env, watch.id)))) throw new Error("Watch was deleted during mutation");
+    const config = watchConfig(watch);
+    await env.PIGEON_KV.put(WATCH + config.id, JSON.stringify(config));
+    return config;
+  });
 }
 
 /** 把监控记进创建者的索引。新建时写；老数据由 cron 补 */
@@ -775,13 +850,21 @@ export async function createWatch(
   ownerId: string,
   input: Omit<Watch, "id" | "ownerId" | "createdAt">,
 ): Promise<Watch> {
-  const config = watchConfig({ id: newId(), ownerId, createdAt: Date.now(), ...input });
-  // 先写索引：中途失败只留下一条指向空处的索引，列表里自然跳过，cron 过后清掉。
-  // 反过来会留下一个照样在跑、却不在任何人列表里的监控，要等 cron 补上索引才看得见、删得掉
-  await indexWatch(env, config);
-  await env.PIGEON_KV.put(WATCH + config.id, JSON.stringify(config));
-  // 状态键等第一次报到或检查时再写：没有状态键就是初始状态
-  return mergeWatch(config, null);
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) {
+      if (!(await getAccount(env, ownerId))) throw new Error("Account no longer exists");
+      const channel = await getChannel(env, input.channelId);
+      if (!channel || channel.ownerId !== ownerId) throw new Error("Watch channel no longer exists");
+      if ((await countWatches(env, ownerId)) >= MAX_ACCOUNT_WATCHES) throw new StorageLimitError("watches", MAX_ACCOUNT_WATCHES);
+    }
+    const config = watchConfig({ id: newId(), ownerId, createdAt: Date.now(), ...input });
+    // 先写索引：中途失败只留下一条指向空处的索引，列表里自然跳过，cron 过后清掉。
+    // 反过来会留下一个照样在跑、却不在任何人列表里的监控，要等 cron 补上索引才看得见、删得掉
+    await indexWatch(env, config);
+    await env.PIGEON_KV.put(WATCH + config.id, JSON.stringify(config));
+    // 状态键等第一次报到或检查时再写：没有状态键就是初始状态
+    return mergeWatch(config, null);
+  });
 }
 
 /** 这个实例已经确认索引补全了：标记只会从无到有，确认过就不必再读。按 KV 绑定分开记，测试里各用各的库 */
@@ -873,18 +956,20 @@ export async function deleteWatch(
   target: string | Pick<Watch, "id" | "ownerId">,
   now: number = Date.now(),
 ): Promise<void> {
-  const id = typeof target === "string" ? target : target.id;
-  if (!isValidId(id)) return;
-  const ownerId = typeof target === "string" ? (await readWatchConfig(env, id))?.ownerId : target.ownerId;
-  await env.PIGEON_KV.put(WATCH_DELETED + id, JSON.stringify({ at: now }), {
-    expirationTtl: WATCH_TOMBSTONE_TTL_SECONDS,
+  return withStorageMutation(env, async () => {
+    const id = typeof target === "string" ? target : target.id;
+    if (!isValidId(id)) return;
+    const ownerId = typeof target === "string" ? (await readWatchConfig(env, id))?.ownerId : target.ownerId;
+    await env.PIGEON_KV.put(WATCH_DELETED + id, JSON.stringify({ at: now }), {
+      expirationTtl: WATCH_TOMBSTONE_TTL_SECONDS,
+    });
+    await Promise.all([
+      env.PIGEON_KV.delete(WATCH + id),
+      env.PIGEON_KV.delete(WATCH_STATE_HEARTBEAT + id),
+      env.PIGEON_KV.delete(WATCH_STATE_SITE + id),
+    ]);
+    if (ownerId) await env.PIGEON_KV.delete(watchOwnerKey(ownerId, id));
   });
-  await Promise.all([
-    env.PIGEON_KV.delete(WATCH + id),
-    env.PIGEON_KV.delete(WATCH_STATE_HEARTBEAT + id),
-    env.PIGEON_KV.delete(WATCH_STATE_SITE + id),
-  ]);
-  if (ownerId) await env.PIGEON_KV.delete(watchOwnerKey(ownerId, id));
 }
 
 /** 删掉这个人建的监控；给了通道就只删推给这个通道的。返回删了几个 */
@@ -894,18 +979,20 @@ export async function deleteWatchesOf(
   channelId?: string,
   now: number = Date.now(),
 ): Promise<number> {
-  const refs = await ownedWatchRefs(env, ownerId);
-  const chosen = await Promise.all(
-    refs.map(async (ref) => {
-      if (channelId === undefined) return ref;
-      // 索引里没记通道的（按说没有）读一次配置再判断
-      const target = ref.channelId ?? (await readWatchConfig(env, ref.id))?.channelId;
-      return target === channelId ? ref : null;
-    }),
-  );
-  const targets = chosen.filter((ref): ref is WatchRef => ref !== null);
-  await Promise.all(targets.map((ref) => deleteWatch(env, ref, now)));
-  return targets.length;
+  return withStorageMutation(env, async () => {
+    const refs = await ownedWatchRefs(env, ownerId);
+    const chosen = await Promise.all(
+      refs.map(async (ref) => {
+        if (channelId === undefined) return ref;
+        // 索引里没记通道的（按说没有）读一次配置再判断
+        const target = ref.channelId ?? (await readWatchConfig(env, ref.id))?.channelId;
+        return target === channelId ? ref : null;
+      }),
+    );
+    const targets = chosen.filter((ref): ref is WatchRef => ref !== null);
+    await Promise.all(targets.map((ref) => deleteWatch(env, ref, now)));
+    return targets.length;
+  });
 }
 
 /** cron 每轮翻一遍的全部监控键。只列键和 metadata，一条值也不读 */
@@ -948,23 +1035,25 @@ export async function watchCatalog(env: Env): Promise<WatchCatalog> {
  * 放够 WATCH_LEFTOVER_GRACE_MS 才清（见那里）。返回清了几把
  */
 export async function removeWatchLeftovers(env: Env, catalog: WatchCatalog, now: number = Date.now()): Promise<number> {
-  const stale: string[] = [];
-  for (const [id, entry] of catalog.states) {
-    if (!catalog.configs.has(id) && now - (entry.state?.at ?? 0) >= WATCH_LEFTOVER_GRACE_MS) stale.push(entry.key);
-  }
-  for (const [id, entry] of catalog.index) {
-    if (!catalog.configs.has(id) && now - (entry.meta?.at ?? 0) >= WATCH_LEFTOVER_GRACE_MS) stale.push(entry.key);
-  }
-  let removed = 0;
-  for (const key of stale) {
-    try {
-      await env.PIGEON_KV.delete(key);
-      removed += 1;
-    } catch {
-      // 下一轮再清
+  return withStorageMutation(env, async () => {
+    const stale: string[] = [];
+    for (const [id, entry] of catalog.states) {
+      if (!catalog.configs.has(id) && now - (entry.state?.at ?? 0) >= WATCH_LEFTOVER_GRACE_MS) stale.push(entry.key);
     }
-  }
-  return removed;
+    for (const [id, entry] of catalog.index) {
+      if (!catalog.configs.has(id) && now - (entry.meta?.at ?? 0) >= WATCH_LEFTOVER_GRACE_MS) stale.push(entry.key);
+    }
+    let removed = 0;
+    for (const key of stale) {
+      try {
+        await env.PIGEON_KV.delete(key);
+        removed += 1;
+      } catch {
+        // 下一轮再清
+      }
+    }
+    return removed;
+  });
 }
 
 /** 本地测试用（/__test__）：某个监控在 KV 里留下了哪些键，连同它们的 metadata */
@@ -1063,10 +1152,12 @@ export async function lastSweepTimes(env: Env): Promise<SweepTimes> {
  * 先读后写不是原子的，两处同时出错顶多各通知一次
  */
 export async function claimSweepNotice(env: Env, kind: SweepKind, now: number = Date.now()): Promise<boolean> {
-  const key = `${SWEEP}notified:${kind}`;
-  if ((await env.PIGEON_KV.get(key)) !== null) return false;
-  await env.PIGEON_KV.put(key, JSON.stringify({ at: now }), { expirationTtl: SWEEP_NOTICE_TTL_SECONDS });
-  return true;
+  return withStorageMutation(env, async () => {
+    const key = `${SWEEP}notified:${kind}`;
+    if ((await env.PIGEON_KV.get(key)) !== null) return false;
+    await env.PIGEON_KV.put(key, JSON.stringify({ at: now }), { expirationTtl: SWEEP_NOTICE_TTL_SECONDS });
+    return true;
+  });
 }
 
 // ── 删除账号 ────────────────────────────────────────────────────────
@@ -1079,17 +1170,20 @@ export async function claimSweepNotice(env: Env, kind: SweepKind, now: number = 
  * 推送进来；账号记录放在最后，中途失败时用户还能凭 secret 再删一次，而不是落得「账号没了、通道还在」。
  */
 export async function deleteAccount(env: Env, account: Account): Promise<void> {
-  // 按人一次删完，下面逐个删通道时就不必每个通道再查一遍
-  await deleteWatchesOf(env, account.id);
-  for (const channel of await listChannels(env, account)) {
-    if (channel.ownerId === account.id) await deleteChannel(env, channel, { watchesDone: true, departing: account.id });
-    else await leaveChannel(env, channel, account, { departing: true });
-  }
-  // 这个账号移除设备时立的墓碑：账号没了，它们再也拦不着谁，留着只是多存一份「哪台设备在这个账号里待过」
-  for (const name of await listKeys(env, `${REMOVED_DEVICE}${account.id}:`)) {
-    await env.PIGEON_KV.delete(name);
-  }
-  await env.PIGEON_KV.delete(ACCOUNT + account.id);
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) { const fresh = await getAccount(env, account.id); if (!fresh) return; refreshRecord(env, account, fresh); }
+    // 按人一次删完，下面逐个删通道时就不必每个通道再查一遍
+    await deleteWatchesOf(env, account.id);
+    for (const channel of await listChannels(env, account)) {
+      if (channel.ownerId === account.id) await deleteChannel(env, channel, { watchesDone: true, departing: account.id });
+      else await leaveChannel(env, channel, account, { departing: true });
+    }
+    // 这个账号移除设备时立的墓碑：账号没了，它们再也拦不着谁，留着只是多存一份「哪台设备在这个账号里待过」
+    for (const name of await listKeys(env, `${REMOVED_DEVICE}${account.id}:`)) {
+      await env.PIGEON_KV.delete(name);
+    }
+    await env.PIGEON_KV.delete(ACCOUNT + account.id);
+  });
 }
 
 // ── 个人偏好 ────────────────────────────────────────────────────────
@@ -1352,12 +1446,14 @@ export async function claimAck(
   messageId: string,
   claimant: Account,
 ): Promise<{ record: AckRecord; first: boolean }> {
-  const key = `${ACK}${channelId}:${messageId}`;
-  const existing = await env.PIGEON_KV.get<AckRecord>(key, "json");
-  if (existing) return { record: existing, first: false };
-  const record: AckRecord = { accountId: claimant.id, name: displayName(claimant), at: Date.now() };
-  await env.PIGEON_KV.put(key, JSON.stringify(record), { expirationTtl: ACK_TTL_SECONDS });
-  return { record, first: true };
+  return withStorageMutation(env, async () => {
+    const key = `${ACK}${channelId}:${messageId}`;
+    const existing = await env.PIGEON_KV.get<AckRecord>(key, "json");
+    if (existing) return { record: existing, first: false };
+    const record: AckRecord = { accountId: claimant.id, name: displayName(claimant), at: Date.now() };
+    await env.PIGEON_KV.put(key, JSON.stringify(record), { expirationTtl: ACK_TTL_SECONDS });
+    return { record, first: true };
+  });
 }
 
 /**
@@ -1384,14 +1480,16 @@ export async function getAck(env: Env, channelId: string, messageId: string): Pr
  * 先读后删：绝大多数恢复消息没人认领过，删除按写入计费。出错不抛 —— 最坏是记录 24 小时后自己过期。
  */
 export async function clearAck(env: Env, channelId: string, messageId: string): Promise<boolean> {
-  const key = `${ACK}${channelId}:${messageId}`;
-  try {
-    if ((await env.PIGEON_KV.get(key)) === null) return false;
-    await env.PIGEON_KV.delete(key);
-    return true;
-  } catch {
-    return false;
-  }
+  return withStorageMutation(env, async () => {
+    const key = `${ACK}${channelId}:${messageId}`;
+    try {
+      if ((await env.PIGEON_KV.get(key)) === null) return false;
+      await env.PIGEON_KV.delete(key);
+      return true;
+    } catch {
+      return false;
+    }
+  });
 }
 
 // ── 举报、屏蔽、停用 ────────────────────────────────────────────────
@@ -1430,9 +1528,14 @@ export async function fileReport(
   if (input.messageId) report.messageId = input.messageId;
   if (input.detail) report.detail = input.detail;
   if (input.excerpt) report.excerpt = input.excerpt;
-  await env.PIGEON_KV.put(reportKey(channel.id, reporter.id, input.messageId), JSON.stringify(report), {
-    expirationTtl: REPORT_TTL_SECONDS,
-  });
+  if (env.SECURITY) {
+    // Mainland evidence is encrypted in the dedicated case store, not duplicated in general KV.
+    await env.SECURITY.storeReport(report, env.SECURITY_CONTEXT);
+  } else {
+    await env.PIGEON_KV.put(reportKey(channel.id, reporter.id, input.messageId), JSON.stringify(report), {
+      expirationTtl: REPORT_TTL_SECONDS,
+    });
+  }
   return report;
 }
 
@@ -1468,19 +1571,21 @@ export function unblockOwner(account: Account, ownerId: string): boolean {
  * 通道记录上的，顺手把那个字段也去掉 —— 只有这一种情况会为停用改写通道记录。
  */
 export async function setSuspended(env: Env, channel: Channel, on: boolean, reason?: string): Promise<void> {
-  if (on) {
-    const suspension: Suspension = { at: Date.now(), ...(reason ? { reason } : {}) };
-    await env.PIGEON_KV.put(SUSPENDED + channel.id, JSON.stringify(suspension));
-    if (!channel.suspended) {
-      channel.suspended = suspension;
-      overlaidSuspension.set(channel, suspension);
+  return withStorageMutation(env, async () => {
+    if (on) {
+      const suspension: Suspension = { at: Date.now(), ...(reason ? { reason } : {}) };
+      await env.PIGEON_KV.put(SUSPENDED + channel.id, JSON.stringify(suspension));
+      if (!channel.suspended) {
+        channel.suspended = suspension;
+        overlaidSuspension.set(channel, suspension);
+      }
+      return;
     }
-    return;
-  }
-  await env.PIGEON_KV.delete(SUSPENDED + channel.id);
-  const legacy = channel.suspended !== undefined && overlaidSuspension.get(channel) !== channel.suspended;
-  delete channel.suspended;
-  if (legacy) await putChannel(env, channel);
+    await env.PIGEON_KV.delete(SUSPENDED + channel.id);
+    const legacy = channel.suspended !== undefined && overlaidSuspension.get(channel) !== channel.suspended;
+    delete channel.suspended;
+    if (legacy) await putChannel(env, channel);
+  });
 }
 
 // ── 推送后维护 ──────────────────────────────────────────────────────
@@ -1564,27 +1669,29 @@ export async function getPushStats(env: Env, channelIds: string[]): Promise<Map<
  * 不丢别的，这是把统计挪出通道记录时就认下的代价。
  */
 async function recordPushStat(env: Env, channelId: string, now: number): Promise<void> {
-  unflushedPushes.set(channelId, (unflushedPushes.get(channelId) ?? 0) + 1);
-  let mine = flushedAt.get(env.PIGEON_KV);
-  if (!mine) flushedAt.set(env.PIGEON_KV, (mine = new Map()));
-  const last = mine.get(channelId);
-  if (last !== undefined && now - last < STAT_FLUSH_MS) return;
-  const stored = await getPushStat(env, channelId);
-  if (stored && now - stored.lastPushAt < STAT_FLUSH_MS) return;
-  // 同一实例里并发的几条推送都会走到这里：第一个把攒下的全部带走，后面的已经无事可做
-  const pending = unflushedPushes.get(channelId) ?? 0;
-  if (pending === 0) return;
-  unflushedPushes.delete(channelId);
-  mine.set(channelId, now);
-  const next: PushStat = { count: (stored?.count ?? 0) + pending, lastPushAt: now };
-  try {
-    await env.PIGEON_KV.put(STAT + channelId, JSON.stringify(next));
-  } catch (err) {
-    // 没写成就放回去，下次落盘时一起带上
-    unflushedPushes.set(channelId, (unflushedPushes.get(channelId) ?? 0) + pending);
-    mine.delete(channelId);
-    throw err;
-  }
+  return withStorageMutation(env, async () => {
+    unflushedPushes.set(channelId, (unflushedPushes.get(channelId) ?? 0) + 1);
+    let mine = flushedAt.get(env.PIGEON_KV);
+    if (!mine) flushedAt.set(env.PIGEON_KV, (mine = new Map()));
+    const last = mine.get(channelId);
+    if (last !== undefined && now - last < STAT_FLUSH_MS) return;
+    const stored = await getPushStat(env, channelId);
+    if (stored && now - stored.lastPushAt < STAT_FLUSH_MS) return;
+    // 同一实例里并发的几条推送都会走到这里：第一个把攒下的全部带走，后面的已经无事可做
+    const pending = unflushedPushes.get(channelId) ?? 0;
+    if (pending === 0) return;
+    unflushedPushes.delete(channelId);
+    mine.set(channelId, now);
+    const next: PushStat = { count: (stored?.count ?? 0) + pending, lastPushAt: now };
+    try {
+      await env.PIGEON_KV.put(STAT + channelId, JSON.stringify(next));
+    } catch (err) {
+      // 没写成就放回去，下次落盘时一起带上
+      unflushedPushes.set(channelId, (unflushedPushes.get(channelId) ?? 0) + pending);
+      mine.delete(channelId);
+      throw err;
+    }
+  });
 }
 
 /** 给人看的统计：通道记录上的旧数（这次改动之前累计的）加上 stat: 里之后的 */
@@ -1609,15 +1716,17 @@ async function deadKey(token: string): Promise<string> {
  * 键名用 token 的摘要：墓碑不因为 token 挂在谁的账号上而重复，也不把 token 本身写进键名。
  */
 export async function markDeadTokens(env: Env, tokens: string[], now: number = Date.now()): Promise<void> {
-  for (const token of new Set(tokens)) {
-    try {
-      await env.PIGEON_KV.put(await deadKey(token), JSON.stringify({ at: now }), {
-        expirationTtl: DEAD_TTL_SECONDS,
-      });
-    } catch {
-      // 某个没写成，下次推到它还会再报失效、再写一次
+  return withStorageMutation(env, async () => {
+    for (const token of new Set(tokens)) {
+      try {
+        await env.PIGEON_KV.put(await deadKey(token), JSON.stringify({ at: now }), {
+          expirationTtl: DEAD_TTL_SECONDS,
+        });
+      } catch {
+        // 某个没写成，下次推到它还会再报失效、再写一次
+      }
     }
-  }
+  });
 }
 
 /**
@@ -1711,8 +1820,10 @@ export async function markRemovedDevice(
   token: string,
   now: number = Date.now(),
 ): Promise<void> {
-  await env.PIGEON_KV.put(await removedDeviceKey(accountId, token), JSON.stringify({ accountId, at: now }), {
-    expirationTtl: REMOVED_DEVICE_TTL_SECONDS,
+  return withStorageMutation(env, async () => {
+    await env.PIGEON_KV.put(await removedDeviceKey(accountId, token), JSON.stringify({ accountId, at: now }), {
+      expirationTtl: REMOVED_DEVICE_TTL_SECONDS,
+    });
   });
 }
 
@@ -1742,11 +1853,13 @@ export async function isRemovedDevice(env: Env, account: Account, token: string)
  * 删不掉也不要紧：这次登记带 renew，登记时刻比墓碑晚，墓碑管不到它（见 isRemovedDevice）
  */
 export async function clearRemovedDevice(env: Env, accountId: string, token: string): Promise<void> {
-  try {
-    await env.PIGEON_KV.delete(await removedDeviceKey(accountId, token));
-  } catch {
-    // 见上
-  }
+  return withStorageMutation(env, async () => {
+    try {
+      await env.PIGEON_KV.delete(await removedDeviceKey(accountId, token));
+    } catch {
+      // 见上
+    }
+  });
 }
 
 export type { ApnsEnv };

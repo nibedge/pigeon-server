@@ -137,7 +137,7 @@ export async function handleHook(
       await clearAck(env, channel.id, id);
     }
   }
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token));
+  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
   report.warnings = [...limited.warnings, ...(report.warnings ?? [])];
   const { results, delivered } = report;
 

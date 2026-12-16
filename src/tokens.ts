@@ -13,6 +13,8 @@ import { buildPayload, pushHeaders, repeatMinutes } from "./push";
 import { allow } from "./ratelimit";
 import { levelRank } from "./receivers";
 import type { Account, Channel, Env, PushParams } from "./types";
+import { authorizeChannelInteraction, isGroupChannel } from "./group-security";
+import { withStorageMutation } from "./mutation";
 
 /**
  * 发送令牌：一个通道除了自己的推送地址（key），还能发出最多 10 个带名字的发送令牌 —— 给 NAS 一个、给 Grafana 一个、
@@ -69,6 +71,8 @@ function newTokenValue(): string {
 export type TokenLevel = "passive" | "active" | "timeSensitive";
 
 export interface SendToken {
+  /** Server-assigned audience at minting; missing legacy metadata is personal in mainland mode. */
+  scope?: "personal" | "group";
   id: string;
   channelId: string;
   name: string;
@@ -140,6 +144,7 @@ function parseToken(raw: unknown): SendToken | null {
     token.perMinute = Math.min(r.perMinute, TOKEN_PER_MINUTE_MAX);
   }
   if (r.disabled === true) token.disabled = true;
+  if (r.scope === "personal" || r.scope === "group") token.scope = r.scope;
   return token;
 }
 
@@ -254,6 +259,10 @@ export async function createToken(
   input: TokenInput,
   now = Date.now(),
 ): Promise<{ token: SendToken; value: string } | string> {
+  return withStorageMutation(env, async () => {
+  const fresh = env.SECURITY ? await getChannel(env, channel.id) : null;
+  if (env.SECURITY && !fresh) throw new Error("Channel unavailable");
+  if (fresh) await authorizeChannelInteraction(env, fresh);
   const index = await readIndex(env, channel.id);
   if (index.tokens.length >= MAX_TOKENS_PER_CHANNEL) {
     return `一个通道最多 ${MAX_TOKENS_PER_CHANNEL} 个发送令牌，先删掉不用的再建`;
@@ -265,6 +274,7 @@ export async function createToken(
   const value = newTokenValue();
   const hash = await sha256(value);
   const token: SendToken = { id: newId(), channelId: channel.id, name, createdAt: now, hint: value.slice(-4) };
+  if (fresh) token.scope = isGroupChannel(fresh) ? "group" : "personal";
   applyInput(token, input);
   await putToken(env, hash, token);
   try {
@@ -275,6 +285,7 @@ export async function createToken(
     throw err;
   }
   return { token, value };
+  });
 }
 
 /** 改名、改限制、停用或恢复。没有这个令牌返回 null */
@@ -447,6 +458,7 @@ async function noticeRetiredUse(
   if (!channel) return;
   const owner = await getAccount(env, channel.ownerId);
   if (!owner || owner.devices.length === 0) return;
+  if (env.SECURITY && !await env.SECURITY.assertPublishing(owner.id)) return;
   const params: PushParams =
     record.kind === "token"
       ? {
@@ -559,8 +571,11 @@ export function tokenIdScope(token?: Pick<SendToken, "id">): string | undefined 
 }
 
 /** 用令牌推的，deliver 要带上的两样：通知上的「来自」和 id 的前缀。用 key 推的两样都没有 */
-export function senderOptions(token?: SendToken): { from?: string; idScope?: string } {
-  return token ? { from: token.name, idScope: tokenIdScope(token) } : {};
+export function senderOptions(token?: SendToken, channel?: Channel): { from?: string; idScope?: string; credentialScope?: "personal" | "group" } {
+  return {
+    ...(token ? { from: token.name, idScope: tokenIdScope(token), credentialScope: token.scope ?? "personal" } : {}),
+    ...(!token && channel ? { credentialScope: isGroupChannel(channel) ? "group" as const : "personal" as const } : {}),
+  };
 }
 
 // ── 每分钟上限 ──────────────────────────────────────────────────────

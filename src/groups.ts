@@ -1,3 +1,4 @@
+import { withStorageMutation, rememberRecord, rebaseRecord } from "./mutation";
 import { getInvite, INVITE_TTL_SECONDS, timingSafeEqual } from "./db";
 import { RATE_WINDOW_SECONDS } from "./ratelimit";
 import type { Env, Invite } from "./types";
@@ -39,7 +40,8 @@ export interface GroupState {
 }
 
 export async function getGroupState(env: Env, channelId: string): Promise<GroupState> {
-  return (await env.PIGEON_KV.get<GroupState>(GROUP + channelId, "json")) ?? {};
+  const state = await env.PIGEON_KV.get<GroupState>(GROUP + channelId, "json");
+  return rememberRecord(env, state ?? {}, state !== null);
 }
 
 /** 写回时顺手清掉过期的邀请和已经没用的作废时刻；什么都不剩就删键，不留空壳 */
@@ -49,21 +51,27 @@ export async function saveGroupState(
   state: GroupState,
   now = Date.now(),
 ): Promise<void> {
-  const next: GroupState = {};
-  const invites = liveInvites(state, now).slice(-MAX_INDEXED_INVITES);
-  if (invites.length) next.invites = invites;
-  // 作废时刻之前的邀请过了有效期都会自己失效，再留着这个时刻就没有意义了
-  if (state.invitesRevokedAt && now - state.invitesRevokedAt < INVITE_TTL_SECONDS * 1000) {
-    next.invitesRevokedAt = state.invitesRevokedAt;
-  }
-  if (state.banned?.length) next.banned = state.banned.slice(-MAX_BANNED);
-  if (Object.keys(next).length === 0) await env.PIGEON_KV.delete(GROUP + channelId);
-  else await env.PIGEON_KV.put(GROUP + channelId, JSON.stringify(next));
+  return withStorageMutation(env, async () => {
+    if (env.WITH_MUTATION_LOCK) rebaseRecord(env, state, await env.PIGEON_KV.get<GroupState>(GROUP + channelId, "json"), true);
+    const next: GroupState = {};
+    const invites = liveInvites(state, now).slice(-MAX_INDEXED_INVITES);
+    if (invites.length) next.invites = invites;
+    // 作废时刻之前的邀请过了有效期都会自己失效，再留着这个时刻就没有意义了
+    if (state.invitesRevokedAt && now - state.invitesRevokedAt < INVITE_TTL_SECONDS * 1000) {
+      next.invitesRevokedAt = state.invitesRevokedAt;
+    }
+    if (state.banned?.length) next.banned = state.banned.slice(-MAX_BANNED);
+    if (Object.keys(next).length === 0) await env.PIGEON_KV.delete(GROUP + channelId);
+    else await env.PIGEON_KV.put(GROUP + channelId, JSON.stringify(next));
+    rememberRecord(env, state, Object.keys(next).length > 0);
+  });
 }
 
 /** 通道删掉了：它的管控状态一并删掉 */
 export async function forgetGroup(env: Env, channelId: string): Promise<void> {
-  await env.PIGEON_KV.delete(GROUP + channelId);
+  return withStorageMutation(env, async () => {
+    await env.PIGEON_KV.delete(GROUP + channelId);
+  });
 }
 
 // ── 邀请 ────────────────────────────────────────────────────────────
@@ -86,16 +94,18 @@ export function liveInvites(state: GroupState, now = Date.now()): IndexedInvite[
  * 记不上不抛：邀请本身已经生效了，「全部作废」还有作废时刻兜底
  */
 export async function recordInvite(env: Env, invite: Invite, now = Date.now()): Promise<void> {
-  try {
-    const state = await getGroupState(env, invite.channelId);
-    state.invites = [
-      ...(state.invites ?? []),
-      { code: invite.code, createdAt: invite.createdAt, expiresAt: invite.expiresAt },
-    ];
-    await saveGroupState(env, invite.channelId, state, now);
-  } catch {
-    // 见上
-  }
+  return withStorageMutation(env, async () => {
+    try {
+      const state = await getGroupState(env, invite.channelId);
+      state.invites = [
+        ...(state.invites ?? []),
+        { code: invite.code, createdAt: invite.createdAt, expiresAt: invite.expiresAt },
+      ];
+      await saveGroupState(env, invite.channelId, state, now);
+    } catch {
+      // 见上
+    }
+  });
 }
 
 /**
@@ -122,13 +132,15 @@ export async function revokeInvite(
   code: string,
   now = Date.now(),
 ): Promise<string | null> {
-  const invite = await getInvite(env, code);
-  if (!invite || invite.channelId !== channelId) return null;
-  await env.PIGEON_KV.delete(INVITE + invite.code);
-  const state = await getGroupState(env, channelId);
-  state.invites = (state.invites ?? []).filter((i) => i.code !== invite.code);
-  await saveGroupState(env, channelId, state, now);
-  return invite.code;
+  return withStorageMutation(env, async () => {
+    const invite = await getInvite(env, code);
+    if (!invite || invite.channelId !== channelId) return null;
+    await env.PIGEON_KV.delete(INVITE + invite.code);
+    const state = await getGroupState(env, channelId);
+    state.invites = (state.invites ?? []).filter((i) => i.code !== invite.code);
+    await saveGroupState(env, channelId, state, now);
+    return invite.code;
+  });
 }
 
 /**
@@ -136,11 +148,13 @@ export async function revokeInvite(
  * 只改 state，不写回 —— 移除成员时和禁入一起写，一次写入。返回删掉了几个邀请码
  */
 export async function revokeAllInvites(env: Env, state: GroupState, now = Date.now()): Promise<number> {
-  const codes = liveInvites(state, now).map((i) => i.code);
-  await Promise.all(codes.map((code) => env.PIGEON_KV.delete(INVITE + code)));
-  state.invites = [];
-  state.invitesRevokedAt = now;
-  return codes.length;
+  return withStorageMutation(env, async () => {
+    const codes = liveInvites(state, now).map((i) => i.code);
+    await Promise.all(codes.map((code) => env.PIGEON_KV.delete(INVITE + code)));
+    state.invites = [];
+    state.invitesRevokedAt = now;
+    return codes.length;
+  });
 }
 
 // ── 禁入 ────────────────────────────────────────────────────────────
@@ -243,16 +257,18 @@ const HOUR_MS = 3_600_000;
  * 刷举报的脚本一秒连发，撞上 KV 同一个键每秒一次的写入上限，正好在这里挡住
  */
 export async function takeReportQuota(env: Env, accountId: string, now = Date.now()): Promise<number> {
-  const hour = Math.floor(now / HOUR_MS);
-  const key = `${REPORT_QUOTA}${accountId}:${hour}`;
-  const used = Number(await env.PIGEON_KV.get(key)) || 0;
-  if (used >= REPORTS_PER_HOUR) return Math.max(1, Math.ceil(((hour + 1) * HOUR_MS - now) / 1000));
-  try {
-    await env.PIGEON_KV.put(key, String(used + 1), { expirationTtl: 2 * 3600 });
-  } catch {
-    return RATE_WINDOW_SECONDS;
-  }
-  return 0;
+  return withStorageMutation(env, async () => {
+    const hour = Math.floor(now / HOUR_MS);
+    const key = `${REPORT_QUOTA}${accountId}:${hour}`;
+    const used = Number(await env.PIGEON_KV.get(key)) || 0;
+    if (used >= REPORTS_PER_HOUR) return Math.max(1, Math.ceil(((hour + 1) * HOUR_MS - now) / 1000));
+    try {
+      await env.PIGEON_KV.put(key, String(used + 1), { expirationTtl: 2 * 3600 });
+    } catch {
+      return RATE_WINDOW_SECONDS;
+    }
+    return 0;
+  });
 }
 
 /** 同一个群的举报，给运营者的通知多久最多推一次 */
@@ -274,14 +290,16 @@ interface ModNote {
  * 返回 null = 这次不推；返回数字 = 现在推，数字是此前被合并掉的条数
  */
 export async function moderatorNotice(env: Env, channelId: string, now = Date.now()): Promise<number | null> {
-  const key = MOD_NOTE + channelId;
-  const note = await env.PIGEON_KV.get<ModNote>(key, "json");
-  // 计数留一周：隔了很久才来的下一条举报，也能带上之前没推的那几条
-  const ttl = { expirationTtl: 7 * 24 * 3600 };
-  if (note && now < note.until) {
-    await env.PIGEON_KV.put(key, JSON.stringify({ ...note, held: note.held + 1 }), ttl);
-    return null;
-  }
-  await env.PIGEON_KV.put(key, JSON.stringify({ until: now + MOD_NOTIFY_WINDOW_MS, held: 0 }), ttl);
-  return note?.held ?? 0;
+  return withStorageMutation(env, async () => {
+    const key = MOD_NOTE + channelId;
+    const note = await env.PIGEON_KV.get<ModNote>(key, "json");
+    // 计数留一周：隔了很久才来的下一条举报，也能带上之前没推的那几条
+    const ttl = { expirationTtl: 7 * 24 * 3600 };
+    if (note && now < note.until) {
+      await env.PIGEON_KV.put(key, JSON.stringify({ ...note, held: note.held + 1 }), ttl);
+      return null;
+    }
+    await env.PIGEON_KV.put(key, JSON.stringify({ until: now + MOD_NOTIFY_WINDOW_MS, held: 0 }), ttl);
+    return note?.held ?? 0;
+  });
 }

@@ -1,6 +1,5 @@
-import { isGroupChannel } from "../group-security";
+import { authorizeChannelInteraction, eligibleRecipients, isGroupChannel, SecurityGateError } from "../group-security";
 import {
-  authenticate,
   getAck,
   getChannel,
   isValidId,
@@ -33,9 +32,9 @@ import { suspensionRejection } from "../policy";
 import { allow, rateLimited } from "../ratelimit";
 import { displayName } from "../db";
 import { fail, ok, tooMany } from "../respond";
-import { resolveSender, retiredMessage, TOKEN_DISABLED_MESSAGE, tokenIdScope } from "../tokens";
+import { resolveSender, retiredMessage, senderOptions, TOKEN_DISABLED_MESSAGE, tokenIdScope } from "../tokens";
 import type { Account, Channel, Env, PushParams } from "../types";
-import { readJSON } from "./account";
+import { readJSON, requireAuth as requireAccountAuth } from "./account";
 
 /**
  * 通知按钮的服务端一半：有人点了要经服务端的按钮（http / reply），App 把消息 id、按钮序号、
@@ -50,13 +49,7 @@ const MAX_REPLY = 1000;
 
 /** Bearer secret + 账号校验，和 routes/account.ts 里同一套（那份没导出，这里就地放一份小的） */
 async function requireAuth(request: Request, env: Env, accountId: string): Promise<Account | Response> {
-  const header = request.headers.get("authorization") ?? "";
-  const secret = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
-  if (!secret) return fail(401, "缺少 Authorization: Bearer <secret>");
-  if (!isValidId(accountId)) return fail(400, "account id 格式不对");
-  const account = await authenticate(env, accountId, secret);
-  if (!account) return fail(401, "账号不存在或凭据不正确");
-  return account;
+  return requireAccountAuth(request, env, accountId);
 }
 
 /** 载入通道并核对身份。needOwner 时只有创建者能过 */
@@ -100,6 +93,7 @@ export async function handleChannelActions(
   }
   const channel = await requireChannel(env, auth, channelId, false);
   if (channel instanceof Response) return channel;
+  await authorizeChannelInteraction(env, channel, auth.id);
   const suspended = suspensionRejection(channel);
   if (suspended) return fail(403, suspended);
 
@@ -153,7 +147,9 @@ export async function handleChannelActions(
     const method = action.type === "reply" ? "POST" : action.method ?? "POST";
     const outBody = outgoingBody(action, { channelId: channel.id, messageId, index, by, at, reply });
     const event = action.type === "reply" ? "reply" : "action";
-    const result = await performHttpAction(method, action.url, action.headers, outBody, secret, at, event);
+    await authorizeChannelInteraction(env, channel, auth.id);
+    await env.SECURITY?.audit({ action: "message.action", outcome: "started", accountId: auth.id, channelId: channel.id, messageId }, env.SECURITY_CONTEXT);
+    const result = await performHttpAction(method, action.url, action.headers, outBody, secret, at, event, env);
     status = result.status;
     httpOk = result.ok;
     httpError = result.error;
@@ -235,6 +231,7 @@ async function announceAction(
   status: number | undefined,
   ok: boolean,
 ): Promise<void> {
+  if (env.SECURITY) { channel = await authorizeChannelInteraction(env, channel, env.SECURITY_CONTEXT?.actorId ?? channel.ownerId); }
   // 措辞和 App 里「谁点过」那一行一致（MessageActionRecord.line）：有状态码写状态码，发不出去写「没送到」
   const tail = status !== undefined ? String(status) : action.url && !ok ? "没送到" : "已记录";
   const line = `${by} 点了「${action.label}」· ${tail}`;
@@ -252,7 +249,7 @@ async function announceAction(
   if (action.url && !ok) payload.action_ok = "0";
   payload.sent_at = Date.now();
   const headers = await pushHeaders(channel.id, params);
-  const recipients = await recipientsOf(env, channel);
+  const recipients = await eligibleRecipients(env, channel, await recipientsOf(env, channel));
   await Promise.all(
     recipients.flatMap((account) => account.devices.map((device) => pushToDevice(env, device, payload, headers))),
   );
@@ -348,6 +345,10 @@ export async function handleReceipt(
   const deadline = Date.now() + wait * 1000;
 
   for (let round = 0; ; round++) {
+    if (env.SECURITY) {
+      const channel = await authorizeChannelInteraction(env, resolved.channel);
+      if (senderOptions(resolved.token, resolved.channel).credentialScope === "personal" && isGroupChannel(channel)) throw new SecurityGateError("credential_scope_changed", "通道权限已改变，请使用新的群组凭据");
+    }
     const view = await receiptView(env, channelId, target);
     // 有人认领了、或有人点过按钮（带了 since 的，要比它新）：不必再等
     const fresh =

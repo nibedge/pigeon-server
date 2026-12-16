@@ -1,4 +1,6 @@
-import { newSecret } from "./db";
+import { outboundFetch } from "./outbound";
+import { getChannel, newSecret } from "./db";
+import { authorizeChannelInteraction, isGroupChannel } from "./group-security";
 import { keyMaterial, urlProblem } from "./actions";
 import type { Env } from "./types";
 
@@ -40,6 +42,7 @@ export interface ReceiptAction {
 }
 
 export interface ReceiptRecord {
+  originScope?: "personal" | "group";
   /** callback 地址，有人认领或点按钮时往这里发事件。推送时带了 callback 才有 */
   callback?: string;
   /** 服务端收下原推送的时刻 */
@@ -71,11 +74,12 @@ export async function initReceipt(
   messageId: string,
   callback: string,
   sentAt: number,
+  originScope?: "personal" | "group",
 ): Promise<void> {
   try {
     const existing = await getReceipt(env, channelId, messageId);
     // 同一个 id 又推了一版（带 callback）：更新地址，已经记下的动作留着
-    await putReceipt(env, channelId, messageId, { ...(existing ?? {}), callback, sentAt });
+    await putReceipt(env, channelId, messageId, { ...(existing ?? {}), callback, sentAt, ...(env.SECURITY ? { originScope: originScope ?? "personal" } : {}) });
   } catch {
     // 见上
   }
@@ -284,6 +288,7 @@ export async function performHttpAction(
   secret: string,
   now = Date.now(),
   event: "action" | "reply" = "action",
+  env?: Pick<Env, "OUTBOUND_FETCH">,
 ): Promise<HttpActionResult> {
   const problem = urlProblem(url, "按钮地址");
   if (problem) return { ok: false, error: problem };
@@ -309,7 +314,7 @@ export async function performHttpAction(
   try {
     let current = signedUrl(url);
     for (let hop = 0; ; hop++) {
-      const res = await fetch(current, {
+      const res = await outboundFetch(env, current, {
         method,
         headers: await signedHeaders(current),
         body: hasBody ? payload : undefined,
@@ -319,6 +324,7 @@ export async function performHttpAction(
       // 3xx 且给了新地址：只在同主机、没超跳数时跟过去，其余就停在这
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => undefined);
         if (!location || hop >= MAX_REDIRECTS) return { ok: res.ok, status: res.status };
         const refused = redirectRefusal(current, location);
         if (refused) return { ok: false, status: res.status, error: refused };
@@ -463,6 +469,14 @@ export async function fireCallback(
   // 推送时已经验过这个地址；这里再挡一次，和代发按钮一样做纵深防御 —— 签了名的请求只发往公网域名
   if (urlProblem(callback, "callback")) return false;
   try {
+    if (raw.SECURITY) {
+      const channel = await getChannel(raw, channelId);
+      if (!channel) return false;
+      const fresh = await authorizeChannelInteraction(raw, channel, raw.SECURITY_CONTEXT?.actorId ?? channel.ownerId);
+      const receipt = await getReceipt(raw, channelId, event.id);
+      if (!receipt || receipt.callback !== callback || (isGroupChannel(fresh) && receipt.originScope !== "group")) return false;
+      await raw.SECURITY.audit({ action: "message.callback", outcome: "started", accountId: raw.SECURITY_CONTEXT?.actorId ?? channel.ownerId, channelId, messageId: event.id }, raw.SECURITY_CONTEXT);
+    }
     const secret = await callbackSecretForSigning(raw, channelId);
     const body = JSON.stringify(event);
     const target = signedUrl(callback);
@@ -471,7 +485,7 @@ export async function fireCallback(
     const timer = setTimeout(() => controller.abort(), ACTION_TIMEOUT_MS);
     try {
       raw.countFetch?.();
-      const res = await fetch(target, {
+      const res = await outboundFetch(raw, target, {
         method: "POST",
         headers: {
           "content-type": "application/json",

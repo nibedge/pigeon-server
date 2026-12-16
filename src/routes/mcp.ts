@@ -403,7 +403,7 @@ async function push(request: Request, env: Env, resolved: Resolved, own: PushPar
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return toolError(blocked);
 
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token));
+  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
   const warnings = [...limited.warnings, ...(report.warnings ?? [])];
   if (report.rejection) return toolError(report.rejection.message);
   const structured: Record<string, unknown> = {

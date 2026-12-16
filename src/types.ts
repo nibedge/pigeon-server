@@ -1,6 +1,15 @@
 import type { ChannelPolicy } from "./policy";
+import type { SecurityContext, SecurityServices } from "./security";
 
 export interface Env {
+  /** Optional independent-runtime bindings. Never present on the overseas Worker by default. */
+  APNS_FETCH?: typeof fetch;
+  OUTBOUND_FETCH?: typeof fetch;
+  DEPLOYMENT_REGION?: "overseas" | "mainland";
+  PUBLIC_ORIGIN?: string;
+  SECURITY?: SecurityServices;
+  SECURITY_CONTEXT?: SecurityContext;
+  WITH_MUTATION_LOCK?: <T>(key: string, work: () => Promise<T>) => Promise<T>;
   PIGEON_KV: KVNamespace;
   APNS_KEY_P8: string;
   APNS_KEY_ID: string;
@@ -159,6 +168,8 @@ export interface AccountPrefs {
  * 每个成员的设备上 —— 等于把凭据发给了群里所有人，谁都能冒用这个地址。
  */
 export interface Channel {
+  /** Mainland authorization scope. Once shared, client presentation flags cannot downgrade it. */
+  scope?: "personal" | "group";
   id: string;
   key: string;
   name: string;
@@ -313,6 +324,8 @@ export interface PushParams {
  * 这是推送内容落盘的第二种情形（第一种是举报附上的原文），最长约 70 分钟，隐私政策里写明了。
  */
 export interface RepeatRecord {
+  /** Mainland scheduling snapshot: private reminders cannot expand after channel promotion. */
+  originScope?: "personal" | "group";
   channelId: string;
   messageId: string;
   /** 原消息的推送参数，id 和 repeat 已经定下。端到端加密的消息这里只有密文 */

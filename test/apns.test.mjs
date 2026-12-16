@@ -185,6 +185,8 @@ check("★ Apple 那边 5xx → 502，请稍后再试", down.status === 502 && d
 check("连不上 Apple → 502", explainFailure(r(502, "连接 APNs 失败: timeout")).status === 502);
 check("内容太长 → 413", explainFailure(r(413, "PayloadTooLarge")).status === 413);
 check("发得太频繁 → 429", explainFailure(r(429, "TooManyRequests")).status === 429);
+const providerBusy = explainFailure(r(429, "TooManyProviderTokenUpdates"));
+check("provider token 限流归服务端连接 → 502，不误称用户发得太频繁", providerBusy.status === 502 && providerBusy.message.includes("服务端推送连接暂时受限") && !providerBusy.message.includes("发得太频繁"));
 check("其他 4xx 不怪发送方 → 502", explainFailure(r(400, "BadCollapseId")).status === 502);
 check("说明都是中文开头", [dead, config, down].every((e) => e.message.startsWith("推送失败：")));
 check(

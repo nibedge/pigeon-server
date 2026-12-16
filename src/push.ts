@@ -1,4 +1,4 @@
-import { isGroupChannel } from "./group-security";
+import { authorizeChannelInteraction, eligibleRecipients, isGroupChannel, SecurityGateError } from "./group-security";
 import { isDeadToken, pushToDevice, type ApnsHeaders } from "./apns";
 import { readBody } from "./body";
 import {
@@ -964,6 +964,8 @@ export function failedTransiently(report: DeliveryReport): boolean {
 }
 
 export interface DeliverOptions {
+  /** Internal credential/scheduled-task audience; never copied from user PushParams. */
+  credentialScope?: "personal" | "group";
   /** cron 补发重复提醒时给出：这是第几次（≥ 2）。补发绕过去重、不重新排期、不计入推送统计 */
   reminder?: number;
   /** 发出时刻（毫秒）。补发时给原消息的，默认是现在 */
@@ -1004,7 +1006,46 @@ export function reportFields(report: DeliveryReport, ignored: string[] = []): Re
   };
 }
 
+/** 推送一律以群主的身份过检查：群组只接收推送地址和发送令牌推来的消息，没有成员发的 */
+async function authorizeDelivery(env: Env, channel: Channel, options: DeliverOptions): Promise<Channel> {
+  const fresh = await authorizeChannelInteraction(env, channel, channel.ownerId);
+  if (options.credentialScope === "personal" && isGroupChannel(fresh)) throw new SecurityGateError("credential_scope_changed", "通道已转换为群组，请重新获取群组发送凭据");
+  return fresh;
+}
+
 export async function deliver(
+  env: Env,
+  channel: Channel,
+  recipients: Account[],
+  incoming: PushParams,
+  options: DeliverOptions = {},
+): Promise<DeliveryReport> {
+  if (!env.SECURITY) return deliverInternal(env, channel, recipients, incoming, options);
+  options = { ...options, credentialScope: options.credentialScope ?? (isGroupChannel(channel) ? "group" : "personal") };
+  const accountId = channel.ownerId;
+  const context = env.SECURITY_CONTEXT;
+  try {
+    channel = await authorizeDelivery(env, channel, options);
+    recipients = await eligibleRecipients(env, channel, recipients);
+  } catch (error) {
+    if (!(error instanceof SecurityGateError)) throw error;
+    await env.SECURITY.audit({ action: "message.publish", outcome: "denied", accountId, channelId: channel.id, reasonCode: error.reason }, context);
+    return { results: [], delivered: 0, warnings: [], rejection: { status: error.status, message: error.message } };
+  }
+  const contentKind = isRetraction(incoming) ? "retraction" : incoming.ciphertext ? "ciphertext" : "plaintext";
+  // Persist a publication attempt before external delivery. No plaintext, ciphertext or keys enter the audit log.
+  await env.SECURITY.audit({ action: "message.publish", outcome: "started", accountId, channelId: channel.id, messageId: incoming.id, contentKind }, context);
+  try {
+    const report = await deliverInternal(env, channel, recipients, incoming, options);
+    await env.SECURITY.audit({ action: "message.publish", outcome: report.rejection ? "denied" : "completed", accountId, channelId: channel.id, messageId: report.messageId, contentKind, delivered: report.delivered, status: report.rejection?.status ?? 200 }, context);
+    return report;
+  } catch (error) {
+    await env.SECURITY.audit({ action: "message.publish", outcome: "failed", accountId, channelId: channel.id, contentKind }, context);
+    throw error;
+  }
+}
+
+async function deliverInternal(
   env: Env,
   channel: Channel,
   recipients: Account[],
@@ -1031,6 +1072,10 @@ export async function deliver(
     await clearAck(env, channel.id, incoming.id);
   }
 
+  if (env.SECURITY) {
+    channel = await authorizeDelivery(env, channel, options);
+    recipients = await eligibleRecipients(env, channel, recipients);
+  }
   const targets = targetsOf(recipients);
   if (targets.length === 0) return { results: [], delivered: 0 };
   if (retraction && incoming.id) return retract(env, channel, recipients, targets, incoming, incoming.id, sentAt);
@@ -1130,6 +1175,10 @@ export async function deliver(
   };
   // 每个人按自己的设置拿一版：免打扰、低于自己设的最低级别的拿静默版本，没授权「紧急」的拿降成时效性的，
   // 其他人拿原样（见 receivers.ts）。几拨并发推，结果合并
+  if (env.SECURITY) {
+    channel = await authorizeDelivery(env, channel, options);
+    recipients = await eligibleRecipients(env, channel, recipients);
+  }
   const tiers = splitRecipients(recipients, channel, params.level, { now: Date.now() });
   const batches = [
     { quiet: false, targets: targetsOf(tiers.asis), payload: stamp(buildPayload(params, category, origin)) },
@@ -1162,7 +1211,7 @@ export async function deliver(
   // 带了 callback：把它连同发出时刻记进回执，认领和点按钮时才找得到往哪发事件。
   // 补发不重记（同一条），一台都没送到也不记（本来就没人收得到、点得了）
   if (params.callback && delivered > 0 && !options.reminder) {
-    await initReceipt(env, channel.id, messageId, params.callback, sentAt);
+    await initReceipt(env, channel.id, messageId, params.callback, sentAt, env.SECURITY ? (isGroupChannel(channel) ? "group" : "personal") : undefined);
   }
   // 实时活动（见 live.ts）：跟在普通推送之后，只开给响着送到了的设备（原样的和 critical 降成时效性的；按接收方设置压成静默的不开，见 receivers.ts）；补发的提醒不再开。出了错不影响这条消息
   if (!options.reminder) {
@@ -1249,6 +1298,11 @@ export async function announceAck(
   messageId: string,
   who: string,
 ): Promise<{ delivered: number; devices: number }> {
+  if (env.SECURITY) {
+    channel = await authorizeChannelInteraction(env, channel, env.SECURITY_CONTEXT?.actorId ?? channel.ownerId);
+    recipients = await eligibleRecipients(env, channel, recipients);
+    await env.SECURITY.audit({ action: "group.ack", outcome: "started", accountId: env.SECURITY_CONTEXT?.actorId ?? channel.ownerId, channelId: channel.id }, env.SECURITY_CONTEXT);
+  }
   const personal = channel.memberIds.length === 0;
   const params: PushParams = {
     title: personal ? "已确认，不再提醒" : `${who} 正在处理`,
@@ -1317,6 +1371,7 @@ export async function noticeThrottled(
 ): Promise<boolean> {
   const owner = recipients.find((account) => account.id === channel.ownerId);
   if (!owner || owner.devices.length === 0) return false;
+  if (env.SECURITY && !await env.SECURITY.assertPublishing(owner.id)) return false;
   const marker = THROTTLE_NOTICE + channel.id;
   try {
     if ((await env.PIGEON_KV.get(marker)) !== null) return false;
@@ -1562,7 +1617,7 @@ async function putRepeat(env: Env, record: RepeatRecord, now: number): Promise<v
  */
 async function scheduleRepeat(
   env: Env,
-  channel: Pick<Channel, "id" | "ownerId">,
+  channel: Channel,
   params: PushParams & { id: string },
   every: number,
   original: { sentAt: number; truncated: boolean; from?: string },
@@ -1580,6 +1635,7 @@ async function scheduleRepeat(
     sentAt: original.sentAt,
     ...(original.truncated ? { truncated: true } : {}),
     ownerId: channel.ownerId,
+    ...(env.SECURITY ? { originScope: isGroupChannel(channel) ? "group" as const : "personal" as const } : {}),
     ...(original.from ? { from: original.from } : {}),
   };
   try {
@@ -1710,7 +1766,13 @@ export async function runReminders(raw: Env, now: number = Date.now()): Promise<
         sentAt: record.sentAt ?? record.until - REPEAT_WINDOW_MS,
         truncated: record.truncated,
         from: record.from,
+        ...(env.SECURITY ? { credentialScope: record.originScope ?? "personal" } : {}),
       });
+      if (env.SECURITY && delivery.rejection) {
+        if (await stillScheduled(env, record)) { await env.PIGEON_KV.delete(name); await releaseSlot(env, record); }
+        report.stopped += 1;
+        continue;
+      }
       // APNs 这一轮没接：不算响过，记录原样留着，下一轮还是这一次。过了截止就不再等，照常收尾
       const failed = failedTransiently(delivery);
       if (failed && now <= record.until) {

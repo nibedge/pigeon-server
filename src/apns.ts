@@ -1,3 +1,4 @@
+import { apnsFetch } from "./outbound";
 import type { ApnsEnv, Env, PushResult } from "./types";
 
 /** 两套环境是完全独立的，token 只在签发它的那一套里有效 */
@@ -291,7 +292,7 @@ async function attempt(
   let res: Response;
   env.countFetch?.();
   try {
-    res = await fetch(`https://${host}/3/device/${deviceToken}`, {
+    res = await apnsFetch(env, `https://${host}/3/device/${deviceToken}`, {
       method: "POST",
       headers: outbound,
       body,
@@ -376,6 +377,9 @@ export function explainFailure(result: PushResult): FailureExplanation {
   }
   if (result.status === 413 || reason === "PayloadTooLarge") {
     return said(413, "内容太长，超过了 Apple 单条推送 4KB 的上限");
+  }
+  if (reason === "TooManyProviderTokenUpdates") {
+    return said(502, "服务端推送连接暂时受限，请稍后再试");
   }
   if (result.status === 429) {
     return said(429, "发得太频繁，Apple 暂时拒收发往这台设备的推送，请稍后再试");

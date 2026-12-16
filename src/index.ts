@@ -1,4 +1,9 @@
+import { withStorageMutation } from "./mutation";
+import { authorizeChannelInteraction, SecurityGateError } from "./group-security";
+import { StorageLimitError } from "./mutation";
 import { explainFailures } from "./apns";
+import { SecurityUnavailable } from "./security";
+import { handleReportStatus } from "./routes/account";
 import { BodyTooLarge, bodyTooLarge, declaredTooLarge, readBodyText } from "./body";
 import { contentRejection } from "./contentfilter";
 import {
@@ -55,6 +60,8 @@ import {
   handleAddDevice,
   handleBlock,
   groupMessagesRetired,
+  requireAuth,
+  requireChannel,
   handleCreateAccount,
   handleCreateInvite,
   handleDeleteAccount,
@@ -307,7 +314,7 @@ async function handleJsonPush(request: Request, env: Env): Promise<Response> {
       const blocked = await contentRejection(env, channel, merged);
       if (blocked) return failed(key, blocked);
 
-      const report = await deliver(env, channel, recipients, merged, senderOptions(found.token));
+      const report = await deliver(env, channel, recipients, merged, senderOptions(found.token, channel));
       report.warnings = [...limited.warnings, ...(report.warnings ?? [])];
       if (report.rejection) return failed(key, report.rejection.message, "tooLarge");
       const common = {
@@ -412,7 +419,7 @@ async function handlePathPush(
   const blocked = await contentRejection(env, channel, params);
   if (blocked) return fail(400, blocked);
 
-  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token));
+  const report = await deliver(env, channel, recipients, params, senderOptions(resolved.token, channel));
   const { results, delivered } = report;
   // 解析请求时的提示排在前面：它们说的是「你发来的东西」，截断之类说的是「推出去的样子」
   report.warnings = [...warnings, ...limited.warnings, ...(report.warnings ?? [])];
@@ -524,10 +531,24 @@ async function routeAccount(
   // 放在鉴权和下面的大陆身份检查之前：不读存储、不占限流
   if (section === "channels" && target && sub === "messages") return groupMessagesRetired();
 
+  if (env.SECURITY && target && ["channels", "keys", "activities"].includes(section ?? "")) {
+    const safety = (method === "DELETE" && sub !== "bans") || sub === "report" || sub === "block";
+    if (!safety) {
+      const account = await requireAuth(request, env, id);
+      if (account instanceof Response) return account;
+      const channel = await requireChannel(env, account, target, false);
+      if (channel instanceof Response) return channel;
+      await authorizeChannelInteraction(env, channel, account.id);
+    }
+  }
+
+
   if (section === "selftest") {
     if (method !== "POST") return fail(405, "只支持 POST");
     return handleSelftest(request, env, id);
   }
+
+  if (section === "reports") return handleReportStatus(request, env, id, target, sub);
 
   if (section === "e2e") {
     if (method !== "DELETE") return fail(405, "只支持 DELETE");
@@ -554,6 +575,16 @@ async function routeAccount(
   if (section === "activities") {
     if (!target || !sub || subTarget !== undefined) return fail(404, "用法：PUT /account/{id}/activities/{通道 id}/{消息 id}");
     return handleActivityToken(request, env, id, target, sub);
+  }
+
+
+  if (section === "identity") {
+    if (!env.SECURITY || sub !== undefined) return fail(404, "没有这个接口");
+    const account = await requireAuth(request, env, id);
+    if (account instanceof Response) return account;
+    // Provider calls run outside the business mutation lock; final proof consumption is local only.
+    const run = () => env.SECURITY!.handleIdentityRequest(request, id, target, env.SECURITY_CONTEXT);
+    return target ? run() : withStorageMutation(env, run);
   }
 
   if (section === "invites") {
@@ -907,10 +938,25 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     routeOutboundForTests(env);
     try {
-      return await app.fetch(request, env);
+      if (env.DEPLOYMENT_REGION === "mainland" && !env.SECURITY) throw new SecurityUnavailable();
+      const context = env.SECURITY_CONTEXT;
+      const pathname = new URL(request.url).pathname;
+      const publicRead = !request.headers.has("authorization") && ["GET", "HEAD", "OPTIONS"].includes(request.method) && ["/", "/healthz", "/ping", "/info", "/privacy", "/terms", "/support", "/service-capabilities", "/.well-known/apple-app-site-association", "/favicon.ico", "/favicon.png", "/apple-touch-icon.png"].includes(pathname);
+      if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: "started" }, context);
+      const special = env.SECURITY ? await env.SECURITY.handleRequest(request, context) : null;
+      const response = special ?? await app.fetch(request, env);
+      if (env.SECURITY && !publicRead) await env.SECURITY.audit({ action: "request", outcome: response.status < 400 ? "completed" : "denied", accountId: context?.actorId, status: response.status, durationMs: context ? Date.now() - context.startedAt : undefined }, context);
+      return response;
     } catch (err) {
       // 账号、监控、令牌这些接口读 JSON 超了上限（见 routes/account.ts readJSON）
       if (err instanceof BodyTooLarge) return withCors(bodyTooLarge(err.limit));
+      if (err instanceof SecurityGateError) return withCors(fail(err.status, err.message, { reason: err.reason }));
+      if (err instanceof StorageLimitError) return withCors(fail(400, err.message));
+      if (env.DEPLOYMENT_REGION === "mainland") {
+        // Exception strings may contain outbound URLs or credentials. Do not send them to journald.
+        console.error("mainland_request_failed");
+        return withCors(fail(503, "安全服务暂时不可用，请稍后再试"));
+      }
       console.error("未处理的异常", err);
       return withCors(fail(500, "服务暂时出了点问题，请稍后再试"));
     }

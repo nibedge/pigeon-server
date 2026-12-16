@@ -1,3 +1,4 @@
+import { outboundFetch } from "./outbound";
 import { probeApns } from "./apns";
 import {
   claimSweepNotice,
@@ -34,7 +35,7 @@ import { gate, isPaused, parseMaintenance, quietEnd, quietNote } from "./watchqu
 export { countWatches, createWatch, deleteWatch, getWatch, listWatches } from "./db";
 
 /** 一个账号最多盯多少个（心跳也算在内）。个人用够了，也挡住有人拿它当爬虫 */
-export const MAX_WATCHES = 20;
+export { MAX_ACCOUNT_WATCHES as MAX_WATCHES } from "./db";
 /** cron 每 5 分钟跑一次，比这更密没意义 */
 export const MIN_INTERVAL_MINUTES = 5;
 /**
@@ -371,7 +372,7 @@ async function scanFor(body: ReadableStream<Uint8Array>, keyword: string): Promi
  * 抓一次。keyword 给了才读正文，而且只读 2xx 的文本 —— 错误页、验证页、图片里找关键词没有意义。
  * 超时抛 FetchTimeout，连不上照常抛出
  */
-async function fetchSite(url: string, keyword?: string): Promise<Fetched> {
+async function fetchSite(url: string, keyword: string | undefined, env: Env): Promise<Fetched> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => {
@@ -380,7 +381,7 @@ async function fetchSite(url: string, keyword?: string): Promise<Fetched> {
   }, FETCH_TIMEOUT_MS);
   try {
     const sentAt = Date.now();
-    const res = await fetch(url, {
+    const res = await outboundFetch(env, url, {
       signal: controller.signal,
       redirect: "follow",
       headers: { "user-agent": "PigeonWatch/1.0 (+https://nfo.im)" },
@@ -415,11 +416,11 @@ async function fetchSite(url: string, keyword?: string): Promise<Fetched> {
   }
 }
 
-async function probe(watch: SiteWatch): Promise<Probe> {
+async function probe(watch: SiteWatch, env: Env): Promise<Probe> {
   const keyword = watch.kind === "keyword" ? watch.keyword ?? "" : undefined;
   let got: Fetched;
   try {
-    got = await fetchSite(watch.url, keyword);
+    got = await fetchSite(watch.url, keyword, env);
   } catch (err) {
     const timeout = err instanceof FetchTimeout;
     const detail = timeout ? `${FETCH_TIMEOUT_MS / 1000} 秒内没有回应` : "连不上";
@@ -1273,7 +1274,7 @@ async function runDueWatch(sweep: Sweep, id: string): Promise<void> {
   sweep.report.checked += 1;
   // 抓网址也是一个子请求。跟着跳转的每一跳其实各算一个，那几个留在余量里
   env.countFetch?.();
-  const result = await probe(watch);
+  const result = await probe(watch, env);
   // 抓取的这几秒里被删了：不推，也不把状态写回去
   if (await isWatchDeleted(env, id)) return;
   await settleSiteCheck(sweep, channel, watch, result);
@@ -1295,7 +1296,7 @@ export async function checkWatchNow(env: Env, watch: Watch, channel: Channel, no
     reserve: () => true,
     release: () => undefined,
   };
-  const result = await probe(watch);
+  const result = await probe(watch, env);
   if (await isWatchDeleted(env, watch.id)) return { deleted: true };
   const done = await settleSiteCheck(sweep, channel, watch, result);
   if (done === "deferred") return { deleted: false, probe: result, watch, alerted: false };

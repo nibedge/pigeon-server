@@ -1,4 +1,4 @@
-import { isGroupChannel } from "../group-security";
+import { isGroupChannel, requireGroupIdentity, authorizeChannelInteraction, eligibleRecipients, SecurityGateError } from "../group-security";
 import {
   addChannel,
   authenticate,
@@ -31,6 +31,7 @@ import {
   putAccount,
   putChannel,
   recipientsOf,
+  promoteGroupChannel,
   removeMember,
   replacePrefs,
   REPORT_REASONS,
@@ -81,6 +82,7 @@ import {
 } from "../watch";
 import type { Account, ApnsEnv, Channel, Device, Env, PushParams, Report, Watch } from "../types";
 import { watchDetails } from "../watchview";
+import { withStorageMutation } from "../mutation";
 
 /** 一个账号最多创建或加入的通道数 */
 const MAX_CHANNELS = 100;
@@ -147,7 +149,7 @@ function channelView(channel: Channel, viewerId: string, stat?: PushStat | null)
     // 停用状态两种身份都看得到：群主要知道为什么推不进去，成员要知道为什么不响了
     ...(channel.suspended ? { suspended: true } : {}),
     // 作为群建的：成员还没加入时，App 也要把它放在群组里
-    ...(channel.group ? { group: true } : {}),
+    ...((channel.group || channel.scope === "group") ? { group: true } : {}),
     // 不再给 member_send：群组只接收推送。旧记录上留着的 memberSend 也不给 —— 1.1 (155) 的 App 据此给成员显示发消息的入口
   };
   // key 是推送凭据。成员只接收，不给他看 —— 否则任何成员都能冒用这个地址
@@ -160,7 +162,9 @@ async function accountView(env: Env, account: Account) {
   const channels = await listChannels(env, account);
   const stats = await getPushStats(env, channels.map((c) => c.id));
   const visible = new Set(channels.map((c) => c.id));
+  const identity = env.SECURITY ? await env.SECURITY.identityStatus(account.id) : undefined;
   return {
+    ...(identity ? { identity: { verified: identity.verified, suspended: identity.suspended, method: identity.method, verified_at: identity.verifiedAt, phone_suffix: identity.phoneSuffix, policy_version: identity.policyVersion } } : {}),
     account_id: account.id,
     name: account.name,
     prefs: account.prefs ?? {},
@@ -208,6 +212,18 @@ export async function requireAuth(
   const account = await authenticate(env, accountId, secret);
   // 账号不存在和 secret 不对回同一个错，免得把「这个 id 存在」这件事漏出去
   if (!account) return fail(401, "账号不存在或凭据不正确");
+  if (env.SECURITY_CONTEXT) env.SECURITY_CONTEXT.actorId = account.id;
+  if (env.SECURITY) {
+    const identity = await env.SECURITY.identityStatus(account.id);
+    const path = new URL(request.url).pathname;
+    const retryDeletion = identity.deleting && request.method === "DELETE" && path === `/account/${accountId}`;
+    if ((identity.accountKnown !== true || identity.lifecycle !== "active") && !retryDeletion) return fail(403, "账号安全状态不可用，请联系支持", { reason: "account_unavailable" });
+    const mayAccessWhileSuspended = request.method === "GET" || request.method === "DELETE" || /\/reports(?:\/|$)|\/report$|\/block$/.test(path);
+    if (identity.suspended && !mayAccessWhileSuspended) {
+      await env.SECURITY.audit({ action: "account.authorization", outcome: "denied", accountId: account.id, reasonCode: "account_suspended" }, env.SECURITY_CONTEXT);
+      return fail(403, "账号的发布权限已暂停，可在举报反馈或支持页面申请复核");
+    }
+  }
   return account;
 }
 
@@ -238,13 +254,30 @@ export async function handleCreateAccount(request: Request, env: Env): Promise<R
   if (!(await allowIp(env.RL_IP, request, "acct"))) {
     return tooMany("注册太频繁了，请过一分钟再试");
   }
-  const device = parseDevice(await readJSON(request));
+  const body = await readJSON(request);
+  const device = parseDevice(body);
   if (typeof device === "string") return fail(400, device);
+  const registration = env.SECURITY ? await env.SECURITY.registration(body, env.SECURITY_CONTEXT) : undefined;
+  if (registration instanceof Response) return registration;
   // 这个推送令牌得是真的、属于本 App，而且这台设备挂的账号还没到上限（见 guard.ts）
   const admission = await admitDevice(env, device, null);
   if (typeof admission === "string") return fail(400, admission);
   const { account, secret } = await createAccount(env, device);
-  await admission.commit(account.id);
+  if (env.SECURITY) {
+    try {
+      if (registration) {
+        await env.SECURITY.bindIdentity(account.id, registration);
+        await env.SECURITY.audit({ action: "account.created", outcome: "completed", accountId: account.id }, env.SECURITY_CONTEXT);
+      } else await env.SECURITY.createAnonymousAccount(account.id, env.SECURITY_CONTEXT);
+      if (env.SECURITY_CONTEXT) env.SECURITY_CONTEXT.actorId = account.id;
+      await admission.commit(account.id);
+    } catch (error) {
+      if (registration) await env.SECURITY.cancelRegistration(account.id, registration);
+      await env.SECURITY.cancelAccountCreation(account.id);
+      await deleteAccount(env, account);
+      throw error;
+    }
+  } else await admission.commit(account.id);
   return ok({ ...(await accountView(env, account)), secret });
 }
 
@@ -327,15 +360,33 @@ export async function handleDeleteAccount(
 ): Promise<Response> {
   const auth = await requireAuth(request, env, accountId);
   if (auth instanceof Response) return auth;
+  return withStorageMutation(env, async () => {
   // 自己建的群的管控状态（邀请索引、禁入名单）随群一起删 —— 隐私政策写的是「连同邀请码和禁入名单」。
   // 只挑自己是创建者的：加入的群的管控状态是别人的
   const owned = (await listChannels(env, auth)).filter((c) => c.ownerId === auth.id).map((c) => c.id);
   await forgetAccountDevices(env, auth);
+  if (env.SECURITY) await env.SECURITY.deleteIdentity(auth.id, env.SECURITY_CONTEXT);
   await deleteAccount(env, auth);
   // 地址已经失效了，这一步失败只留下一条没人读的记录
   await Promise.all(owned.map((id) => forgetGroup(env, id).catch(() => {})));
   await Promise.all(owned.map((id) => forgetTokens(env, id).catch(() => {})));
   return ok({ deleted: true });
+  });
+}
+
+export async function handleReportStatus(request: Request, env: Env, accountId: string, reportId?: string, operation?: string): Promise<Response> {
+  if (!env.SECURITY) return fail(404, "当前服务尚未提供举报反馈查询");
+  const account = await requireAuth(request, env, accountId);
+  if (account instanceof Response) return account;
+  if (request.method === "GET" && !reportId) return ok({ reports: await env.SECURITY.reportsFor(account.id) });
+  if (request.method === "POST" && reportId && operation === "appeal") {
+    const body = await readJSON(request);
+    const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 1000) : "";
+    if (!reason) return fail(400, "请填写复核说明");
+    if (!await env.SECURITY.appealReport(account.id, reportId, reason, env.SECURITY_CONTEXT)) return fail(404, "没有可复核的举报记录");
+    return ok({ appealed: true });
+  }
+  return fail(405, "不支持的举报反馈操作");
 }
 
 /**
@@ -515,10 +566,12 @@ export async function handleUpdateChannel(
   // 「允许成员发消息」已停用（1.1 (155) 的 App 还有这个开关）：要打开的整个请求拒掉，
   // 放在读通道、升级成群和任何写入之前。member_send 不是布尔的照旧不认、不报错
   if (body.member_send === true) return groupMessagesRetired();
+  return withStorageMutation(env, async () => {
   const channel = await requireChannel(env, auth, channelId, true);
   if (channel instanceof Response) return channel;
 
   // 默认的按钮、回调地址先验一遍：错了当场说，不等推送时才悄悄丢掉（见 actions.ts）。
+  // 放在升级成群之前 —— 大陆部署升级成群会换推送 key、清掉发送令牌，撤不回来，不能升完了才说这个请求不行。
   // 只收加密、是不是群组都看这次请求之后：同一个请求里一边打开「只收加密」或设成群组、一边设默认按钮的也要拦下。
   // 群组的默认按钮不能带「回一句」；但原样交回已存的那份不拦 —— App 存级别、铃声时会把整份默认值带回来，
   // 通道还是个人通道时存下的「回一句」不该让群主从此什么设置都存不了（投递时照样会去掉，见 prepareInteraction）
@@ -530,6 +583,12 @@ export async function handleUpdateChannel(
     const unchangedActions = sentActions !== null && sentActions === channel.defaults?.actions;
     const rejected = defaultsRejection(submitted, new URL(request.url).host, e2eOnly, willBeGroup && !unchangedActions);
     if (rejected) return fail(400, rejected);
+  }
+
+  if (env.SECURITY) {
+    if (body.group === false && isGroupChannel(channel)) throw new SecurityGateError("group_scope_permanent", "群组不能改回个人通道，请另建个人通道");
+    if (body.group === true) { await requireGroupIdentity(env, auth.id); await promoteGroupChannel(env, channel); }
+    else if (isGroupChannel(channel)) await requireGroupIdentity(env, auth.id);
   }
   if (typeof body.name === "string") {
     channel.name = body.name.trim().slice(0, 40) || channel.name;
@@ -578,6 +637,7 @@ export async function handleUpdateChannel(
   // 设为群组时 App 先请人确认使用条款
   if (acceptTerms(auth, body)) await putAccount(env, auth);
   return ok(await accountView(env, auth));
+  });
 }
 
 /**
@@ -893,6 +953,7 @@ export async function handleAck(
   }
   const channel = await requireChannel(env, auth, channelId, false);
   if (channel instanceof Response) return channel;
+  await authorizeChannelInteraction(env, channel, auth.id);
   const suspended = suspensionRejection(channel);
   if (suspended) return fail(403, suspended);
 
@@ -936,6 +997,7 @@ export async function handleAck(
  */
 async function notifyOwnerOfJoin(env: Env, channel: Channel, member: Account): Promise<void> {
   try {
+    channel = await authorizeChannelInteraction(env, channel, member.id, true);
     const owner = await getAccount(env, channel.ownerId);
     if (!owner || owner.devices.length === 0) return;
     const params: PushParams = {
@@ -966,27 +1028,35 @@ export async function handleJoinInvite(
   if (!(await allowIp(env.RL_IP, request, "invite"))) return tooManyInviteTries();
   const auth = await requireAuth(request, env, accountId);
   if (auth instanceof Response) return auth;
-  const opened = await openInvite(env, code);
-  if (!opened) return fail(404, "邀请码不存在或已过期");
-  const { invite, state } = opened;
-  const channel = await getChannel(env, invite.channelId);
-  if (!channel) return fail(404, "这个群组已经被删除了");
-  const suspended = suspensionRejection(channel);
-  if (suspended) return fail(403, suspended);
-  if (isBlocked(auth, channel.ownerId)) {
-    return fail(403, "你屏蔽了这个群的创建者。要加入，请先在「设置 → 隐私与安全 → 已屏蔽」里解除");
-  }
-  if (isBanned(state, auth.id)) {
-    return fail(403, "群主已把你移出这个群，不能再用邀请加入");
-  }
-
-  const result = await joinChannel(env, channel, auth);
-  if (result === "full") return fail(400, "群组已满");
-  if (result === "joined") await notifyOwnerOfJoin(env, channel, auth);
+  // Admission checks and membership commit share the same local storage lock.
+  // Re-read authorization after queuing so a revoked invite / ban cannot race a join.
+  const admitted = await withStorageMutation(env, async () => {
+    const freshAuth = await requireAuth(request, env, accountId);
+    if (freshAuth instanceof Response) return freshAuth;
+    const opened = await openInvite(env, code);
+    if (!opened) return fail(404, "邀请码不存在或已过期");
+    const { invite, state } = opened;
+    const channel = await getChannel(env, invite.channelId);
+    if (!channel) return fail(404, "这个群组已经被删除了");
+    const suspended = suspensionRejection(channel);
+    if (suspended) return fail(403, suspended);
+    if (isBlocked(freshAuth, channel.ownerId)) {
+      return fail(403, "你屏蔽了这个群的创建者。要加入，请先在「设置 → 隐私与安全 → 已屏蔽」里解除");
+    }
+    if (isBanned(state, freshAuth.id)) {
+      return fail(403, "群主已把你移出这个群，不能再用邀请加入");
+    }
+    const result = await joinChannel(env, channel, freshAuth);
+    if (result === "full") return fail(400, "群组已满");
+    return { result, channel, account: freshAuth };
+  });
+  if (admitted instanceof Response) return admitted;
+  const { result, channel, account } = admitted;
+  if (result === "joined") await notifyOwnerOfJoin(env, channel, account);
   return ok({
     result,
-    channel: channelView(channel, auth.id, await getPushStat(env, channel.id).catch(() => null)),
-    ...(await accountView(env, auth)),
+    channel: channelView(channel, account.id, await getPushStat(env, channel.id).catch(() => null)),
+    ...(await accountView(env, account)),
   });
 }
 
@@ -1066,15 +1136,15 @@ async function notifyModerators(env: Env, report: Report): Promise<void> {
     if (!inbox || inbox.suspended || inbox.policy?.e2eOnly) return;
     const held = await moderatorNotice(env, report.channelId);
     if (held === null) return;
-    const reasonLine = `${REPORT_REASONS[report.reason] ?? report.reason}${report.detail ? `：${report.detail}` : ""}`;
+    const reasonLine = env.SECURITY ? "请在受限案件管理工具中查看并处理举报" : `${REPORT_REASONS[report.reason] ?? report.reason}${report.detail ? `：${report.detail}` : ""}`;
     const lines = [
       reasonLine,
-      report.excerpt ? `附上的内容：${report.excerpt.slice(0, 200)}` : "",
+      !env.SECURITY && report.excerpt ? `附上的内容：${report.excerpt.slice(0, 200)}` : "",
       held > 0 ? `上次通知之后又收到 ${held} 条` : "",
-      `通道 ${report.channelId}`,
+      env.SECURITY ? "举报证据仅在案件库内查看" : `通道 ${report.channelId}`,
     ].filter(Boolean);
     await deliver(env, inbox, await recipientsOf(env, inbox), {
-      title: `举报 · ${report.channelName}`,
+      title: env.SECURITY ? "Pigeon · 待处理举报" : `举报 · ${report.channelName}`,
       body: lines.join(" · "),
       level: "timeSensitive",
       tags: "rotating_light",

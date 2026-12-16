@@ -1,3 +1,4 @@
+import { authorizeChannelInteraction, eligibleRecipients } from "./group-security";
 import { isDeadToken, pushToDevice, type ApnsHeaders } from "./apns";
 import { sha256 } from "./db";
 import type { Account, ApnsEnv, Channel, Device, Env, PushParams, PushResult } from "./types";
@@ -340,6 +341,7 @@ export async function liveAfterDelivery(env: Env, delivery: LiveDelivery): Promi
   if (!delivery.hadId) return undefined;
   const { params } = delivery;
   try {
+    if (env.SECURITY) { delivery.channel = await authorizeChannelInteraction(env, delivery.channel); delivery.recipients = await eligibleRecipients(env, delivery.channel, delivery.recipients); }
     if (params.status === "firing" && liveRequested(params)) return await startLive(env, delivery);
     if (params.status === "resolved" && (liveRequested(params) || hasStartTokens(delivery.recipients))) {
       return await endLive(env, delivery.channel, delivery.recipients, delivery.messageId, delivery.sentAt, "resolved", liveRequested(params));
@@ -408,6 +410,7 @@ export async function endLive(
   end: "resolved" | "retracted",
   requested = false,
 ): Promise<LiveReport | undefined> {
+  if (env.SECURITY) { channel = await authorizeChannelInteraction(env, channel); recipients = await eligibleRecipients(env, channel, recipients); }
   const [record, entries] = await Promise.all([
     readRecord(env, channel.id, messageId),
     listEntries(env, channel.id, messageId, recipients),
@@ -463,6 +466,7 @@ export async function liveOnAck(
   messageId: string,
   who: string,
 ): Promise<LiveReport | undefined> {
+  if (env.SECURITY) { channel = await authorizeChannelInteraction(env, channel, env.SECURITY_CONTEXT?.actorId ?? channel.ownerId); recipients = await eligibleRecipients(env, channel, recipients); }
   if (!hasStartTokens(recipients)) return undefined;
   try {
     const [record, entries] = await Promise.all([

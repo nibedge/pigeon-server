@@ -145,7 +145,7 @@ export async function deliverAlertGroup(
       refused.add(params.id);
       return true;
     }
-    const report = await deliver(env, channel, recipients, merged, senderOptions(token));
+    const report = await deliver(env, channel, recipients, merged, senderOptions(token, channel));
     devices = Math.max(devices, report.results.length);
     for (const w of [...limited.warnings, ...(report.warnings ?? [])]) if (!warnings.includes(w)) warnings.push(w);
     const entry: Sent = { id: params.id, status, delivered: report.delivered };
