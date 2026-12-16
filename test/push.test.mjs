@@ -38,6 +38,7 @@ import {
   pushGate,
   rawPathText,
   shapeParams,
+  soundForDevice,
   THROTTLED_QUIET,
   TTL_MAX_SECONDS,
   unknownSound,
@@ -1308,15 +1309,24 @@ console.log("\n★ 参数规整：action、图片地址、链接铃声、ttl、c
   check("★ level=critical：说明暂时按时效性送达", shape({ level: "critical" }).warnings.includes(CRITICAL_PENDING) && CRITICAL_PENDING.includes("时效性"));
   check("★ 不是内置铃声：提醒一句", shape({ sound: "foghorn.caf" }).warnings.some((w) => w.includes("foghorn.caf")));
   const alias = shape({ sound: "Bell.caf" });
-  check("★ 别的推送工具常写的铃声名：换成听起来最接近的内置铃声（带 .caf，系统按文件名找），不提醒", alias.params.sound === "chime_soft.caf" && alias.warnings.length === 0, JSON.stringify(alias));
-  check("急促的归告警、旋律的归叮咚，带不带 .caf 都认",
-    shape({ sound: "alarm" }).params.sound === "alert_urgent.caf" && shape({ sound: "horn" }).params.sound === "alert_siren.caf"
-      && shape({ sound: "suspense" }).params.sound === "alert_radar.caf" && shape({ sound: " minuet.caf " }).params.sound === "chime_rise.caf");
+  check("★ 别的推送工具常写的铃声名：换成听起来最接近的内置铃声（带 .caf，系统按文件名找），不提醒", alias.params.sound === "chime_bell.caf" && alias.warnings.length === 0, JSON.stringify(alias));
+  check("按名字的意思找最像的，带不带 .caf 都认",
+    shape({ sound: "alarm" }).params.sound === "alert_ringer.caf" && shape({ sound: "horn" }).params.sound === "alert_klaxon.caf"
+      && shape({ sound: "suspense" }).params.sound === "alert_heartbeat.caf" && shape({ sound: " minuet.caf " }).params.sound === "chime_harp.caf"
+      && shape({ sound: "MailSent" }).params.sound === "soft_whoosh.caf");
   const foreign = ["alarm", "anticipate", "bell", "birdsong", "bloom", "calypso", "chime", "choo", "descent", "electronic", "fanfare", "glass", "gotosleep",
     "healthnotification", "horn", "ladder", "mailsent", "minuet", "multiwayinvitation", "newmail", "newsflash", "noir", "paymentsuccess", "shake",
     "sherwoodforest", "spell", "suspense", "telegraph", "tiptoes", "typewriters", "update"];
-  const unmapped = foreign.filter((name) => !BUILTIN_SOUNDS.includes((builtinForAlias(`${name}.caf`) ?? "").replace(/\.caf$/, "")));
+  const targets = foreign.map((name) => (builtinForAlias(`${name}.caf`) ?? "").replace(/\.caf$/, ""));
+  const unmapped = foreign.filter((name, i) => !BUILTIN_SOUNDS.includes(targets[i]));
   check(`★ 对照表的 ${foreign.length} 个名字都落在内置铃声上`, unmapped.length === 0, unmapped.join(" "));
+  // 原先 31 个名字挤在 5 个铃声上，不同的提醒响起来一个样：现在尽量一个名字一个铃声
+  const distinct = new Set(targets).size;
+  check(`★ 不同的名字大多响不同的铃声（${foreign.length} 个名字落在 ${distinct} 个铃声上）`, distinct >= 28, String(distinct));
+  const shared = targets.filter((t, i) => targets.indexOf(t) !== i);
+  check("合用一个铃声的只有泛泛的提示音名字", shared.every((t) => t === "chime_soft" || t === "soft_drop"), shared.join(" "));
+  check("★ 内置铃声 32 个、不重复，文件名都是 告警 alert_ / 提示 chime_ / 轻柔 soft_ 开头", BUILTIN_SOUNDS.length === 32
+    && new Set(BUILTIN_SOUNDS).size === 32 && BUILTIN_SOUNDS.every((s) => /^(alert|chime|soft)_[a-z]+$/.test(s)), BUILTIN_SOUNDS.join(" "));
   check("★ 接收者手机上真有这个名字的铃声（同步过的选择、默认铃声）：不换，响他的",
     shape({ sound: "bell.caf" }, { recipients: [{ prefs: { sounds: { c: "bell.caf" } } }] }).params.sound === "bell.caf"
       && shape({ sound: "glass" }, { recipients: [{ prefs: { defaultSound: "Glass.caf" } }] }).params.sound === "glass");
@@ -1493,6 +1503,38 @@ console.log("\n★ 到期撤回只推给认得它的设备：旧版 App 当它�
   check("★ deliver 的 expiry：旧版 App 的设备一律跳过", d.delivered === 1 && pushesTo(ipadToken, direct).length === 0 && pushesTo(me.devices[0].token, direct).length === 1);
   const none = await deliver(env, channel, [me], { id: "mix3", delete: "1", reason: "expired" }, { expiry: true });
   check("一台认得的都没有：一条都不推", none.delivered === 0 && apns.length === direct + 1);
+}
+
+console.log("\n★ 后加的内置铃声：旧版 App 手机上没有，推给它时换成最早 5 个里最接近的");
+{
+  const FIRST = ["alert_urgent", "alert_siren", "alert_radar", "chime_soft", "chime_rise"];
+  const oldApp = { token: "x", env: "sandbox", name: "1.1 (155)", addedAt: 0 };
+  const newApp = { ...oldApp, supports: ["expiry"] };
+  const later = BUILTIN_SOUNDS.filter((s) => !FIRST.includes(s));
+  const swapped = later.map((s) => soundForDevice(`${s}.caf`, oldApp));
+  check(`★ 后加的 ${later.length} 个都换成最早 5 个里的一个（带 .caf）`, later.length === 27
+    && swapped.every((s) => typeof s === "string" && FIRST.includes(s.replace(/\.caf$/, "")) && s.endsWith(".caf")), swapped.join(" "));
+  check("告警类换成告警类，别的换成提示类", later.every((s, i) => s.startsWith("alert_") === swapped[i].startsWith("alert_")));
+  check("不带 .caf、大小写不同也认", soundForDevice("chime_bell", oldApp) === "chime_soft.caf" && soundForDevice(" Alert_Ringer.CAF ", oldApp) === "alert_urgent.caf");
+  check("★ 新版 App（报了 expiry）原样", later.every((s) => soundForDevice(`${s}.caf`, newApp) === `${s}.caf`));
+  check("最早 5 个、default、自己录的、不认识的、没有铃声：原样",
+    ["alert_siren", "chime_rise.caf", "default", "rec_1733.caf", "foghorn"].every((s) => soundForDevice(s, oldApp) === s)
+      && soundForDevice(undefined, oldApp) === undefined);
+
+  // 同一个账号两台：iPhone 装的新版，iPad 还是 1.1 (155)
+  const { env, channel } = makeEnv();
+  const ipadToken = "e".repeat(64);
+  const mixed = { ...me, devices: [{ ...me.devices[0], supports: ["expiry"] }, { token: ipadToken, env: "sandbox", name: "iPad", addedAt: 0 }] };
+  const from = apns.length;
+  const r = await deliver(env, channel, [mixed], { body: "闹钟", sound: "alarm", id: "snd" });
+  const phone = pushesTo(me.devices[0].token, from)[0]?.payload;
+  const ipad = pushesTo(ipadToken, from)[0]?.payload;
+  check("★ alarm：新版响电铃，旧版响紧急三连（它有的、最接近的），都不提醒", r.delivered === 2
+    && phone?.aps.sound === "alert_ringer.caf" && ipad?.aps.sound === "alert_urgent.caf" && r.warnings.length === 0, JSON.stringify([phone?.aps, ipad?.aps, r.warnings]));
+  check("只换铃声，别的都一样", ipad && phone && JSON.stringify({ ...ipad, aps: { ...ipad.aps, sound: 0 } }) === JSON.stringify({ ...phone, aps: { ...phone.aps, sound: 0 } }));
+  const from2 = apns.length;
+  await deliver(env, channel, [mixed], { body: "原有的", sound: "alert_siren", id: "snd2" });
+  check("最早 5 个两台都原样", pushesTo(me.devices[0].token, from2)[0]?.payload.aps.sound === "alert_siren" && pushesTo(ipadToken, from2)[0]?.payload.aps.sound === "alert_siren");
 }
 
 console.log("\n★ 群里的到期撤回：只推给当初收到了、现在还在群里的人");

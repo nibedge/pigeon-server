@@ -92,15 +92,42 @@ curl https://{site}/{key} -d title=Code -d body=482913 -d ttl=600 -d autoCopy=1
     id: "sounds",
     title: "Sounds",
     md: `
-Set \`sound\` to one of these names (with or without \`.caf\`). A sound the recipient chose for the channel in the app takes priority. Sounds a recipient recorded or imported exist only on their phone; long-press one in the app's sound list to copy its parameter, or write the name it has in the app (case-insensitive, such as \`sound=My Alarm\`; except the names in the mapping table below).
+Set \`sound\` to one of these names (with or without \`.caf\`). The prefix tells the kind: \`alert_\` sounds are loud and urgent, for watching production, on-call and \`call=1\`; \`chime_\` sounds are for everyday notifications; \`soft_\` sounds are quiet and unobtrusive. A sound the recipient chose for the channel in the app takes priority. Sounds a recipient recorded or imported exist only on their phone; long-press one in the app's sound list to copy its parameter, or write the name it has in the app (case-insensitive, such as \`sound=My Alarm\`; except the names in the mapping table below).
 
 | Name | Sounds like | Length |
 |---|---|---|
 | \`alert_urgent\` | Urgent: three quick high beeps | 0.7 s |
 | \`alert_siren\` | Siren: sweeping tone, hardest to miss | 1.4 s |
 | \`alert_radar\` | Radar: low pulses, steady for on-call | 1.0 s |
-| \`chime_soft\` | Chime: one clear note for everyday alerts | 0.5 s |
+| \`alert_ringer\` | Alarm bell: an old-school bell ringing hard | 1.5 s |
+| \`alert_klaxon\` | Horn: two loud, blaring honks | 1.0 s |
+| \`alert_whistle\` | Steam whistle: one short, one long; loud but not shrill | 1.3 s |
+| \`alert_morse\` | Morse: dots and dashes | 1.3 s |
+| \`alert_digital\` | Digital: a quick run of electronic blips | 0.9 s |
+| \`alert_bulletin\` | Bulletin: brassy chord stabs, like breaking news | 0.8 s |
+| \`alert_buzz\` | Buzz: like a phone vibrating on a table | 1.0 s |
+| \`alert_heartbeat\` | Heartbeat: a low thump-thump once a second, good for on-call | 1.5 s |
+| \`alert_fail\` | Error tone: two sinking notes for errors and failed builds | 0.7 s |
+| \`chime_soft\` | Clear chime: one clear note for everyday alerts | 0.5 s |
 | \`chime_rise\` | Rising chime: three rising notes for done or recovered | 0.6 s |
+| \`chime_bell\` | Bell: one strike with a long ring | 2.6 s |
+| \`chime_windbell\` | Wind chimes: a few tubes knocking gently | 2.7 s |
+| \`chime_crystal\` | Crystal: two clear taps on glass | 1.3 s |
+| \`chime_marimba\` | Marimba: a light four-note phrase | 1.1 s |
+| \`chime_harp\` | Arpeggio: plucked strings rippling upward | 2.0 s |
+| \`chime_sparkle\` | Sparkle: a handful of glittering high notes | 1.4 s |
+| \`chime_steps\` | Steps: five notes stepping up | 1.5 s |
+| \`chime_fall\` | Descending: four notes going down, for wrapping up | 1.6 s |
+| \`chime_door\` | Doorbell: ding-dong, someone's here | 2.0 s |
+| \`chime_success\` | Success tone: a quick, bright jump up | 0.9 s |
+| \`chime_fanfare\` | Fanfare: ta, ta, taaa for good news | 0.8 s |
+| \`chime_gong\` | Gong: one low stroke with a dark ring | 2.8 s |
+| \`soft_whoosh\` | Whoosh: like something just sent | 0.8 s |
+| \`soft_night\` | Good Night: three soft notes drifting down | 2.2 s |
+| \`soft_drop\` | Droplet: two drops of water, very light | 0.5 s |
+| \`soft_tick\` | Tick-Tock: a few light wood taps | 0.6 s |
+| \`soft_chirp\` | Chirp: a few crisp chirps | 0.7 s |
+| \`soft_flute\` | Flute: a short, lilting phrase | 1.1 s |
 | \`default\` | System default | — |
 | \`none\` | Silent (\`silence\`, \`silent\` and \`mute\` also work) | — |
 
@@ -108,13 +135,40 @@ Scripts moved over from another push tool can keep that tool's sound names: the 
 
 | Name sent | Plays |
 |---|---|
-| \`alarm\` \`newsflash\` \`telegraph\` \`typewriters\` | \`alert_urgent\` |
-| \`horn\` | \`alert_siren\` |
-| \`electronic\` \`multiwayinvitation\` \`noir\` \`shake\` \`suspense\` | \`alert_radar\` |
-| \`bell\` \`bloom\` \`chime\` \`descent\` \`glass\` \`gotosleep\` \`healthnotification\` \`mailsent\` \`newmail\` \`tiptoes\` \`update\` | \`chime_soft\` |
-| \`anticipate\` \`birdsong\` \`calypso\` \`choo\` \`fanfare\` \`ladder\` \`minuet\` \`paymentsuccess\` \`sherwoodforest\` \`spell\` | \`chime_rise\` |
+| \`alarm\` | \`alert_ringer\` |
+| \`anticipate\` | \`chime_rise\` |
+| \`bell\` | \`chime_bell\` |
+| \`birdsong\` | \`soft_chirp\` |
+| \`bloom\` | \`soft_drop\` |
+| \`calypso\` | \`chime_marimba\` |
+| \`chime\` | \`chime_windbell\` |
+| \`choo\` | \`alert_whistle\` |
+| \`descent\` | \`chime_fall\` |
+| \`electronic\` | \`alert_digital\` |
+| \`fanfare\` | \`chime_fanfare\` |
+| \`glass\` | \`chime_crystal\` |
+| \`gotosleep\` | \`soft_night\` |
+| \`healthnotification\` | \`chime_soft\` |
+| \`horn\` | \`alert_klaxon\` |
+| \`ladder\` | \`chime_steps\` |
+| \`mailsent\` | \`soft_whoosh\` |
+| \`minuet\` | \`chime_harp\` |
+| \`multiwayinvitation\` | \`chime_door\` |
+| \`newmail\` | \`chime_soft\` |
+| \`newsflash\` | \`alert_bulletin\` |
+| \`noir\` | \`chime_gong\` |
+| \`paymentsuccess\` | \`chime_success\` |
+| \`shake\` | \`alert_buzz\` |
+| \`sherwoodforest\` | \`soft_flute\` |
+| \`spell\` | \`chime_sparkle\` |
+| \`suspense\` | \`alert_heartbeat\` |
+| \`telegraph\` | \`alert_morse\` |
+| \`tiptoes\` | \`soft_tick\` |
+| \`typewriters\` | \`alert_urgent\` |
+| \`update\` | \`soft_drop\` |
 
 - Names outside these two tables that the recipient's phone doesn't have are still delivered, with the default sound; \`warnings\` notes it.
+- Older app versions only have the first five: \`alert_urgent\`, \`alert_siren\`, \`alert_radar\`, \`chime_soft\` and \`chime_rise\`. Other built-in sounds, including the ones the mapping table points to, play the closest of those five on older versions; once the recipient updates the app, they play as listed above.
 - \`call=1\` rings for about 30 seconds (newer app versions extend the sound on the phone), to wake someone up. With \`repeat\`, it rings like that every few minutes until someone taps “Got it”.
 - \`soundUrl\`: an HTTPS audio URL that newer app versions download and play as this notification's sound, such as a spoken alert generated per message. CAF, M4A, MP3 and WAV up to 6 MB and 30 seconds; if it can't be downloaded within 10 seconds, \`sound\` is used. It only takes effect on the recipient's own channels (and not when image loading is off for that channel); in a joined group, members don't download it and hear the sound they picked for that group. \`call=1\` is unaffected and still rings repeatedly in groups.
 - Silent deliveries (\`passive\`, quiet hours, a recipient muting the channel) never ring, including \`call\` and \`soundUrl\`.

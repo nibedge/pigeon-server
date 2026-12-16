@@ -113,15 +113,42 @@ curl https://{site}/{key} --data-urlencode "title=验证码" -d body=482913 -d t
     id: "sounds",
     title: "铃声",
     md: `
-\`sound\` 写下面的名字（带不带 \`.caf\` 都行）。接收者在 App 里给这个通道选过铃声的，以他选的为准；他自己录的、导入的铃声只在他手机上有，参数在 App 的铃声列表里长按复制，也可以直接写它在 App 里显示的名字（不分大小写，比如 \`sound=我的闹钟\`；下面对照表里的名字除外）。
+\`sound\` 写下面的名字（带不带 \`.caf\` 都行）。名字按类开头：\`alert_\` 告警类，响、急，适合盯生产、值班和连响；\`chime_\` 提示类，日常提醒；\`soft_\` 轻柔类，小声、不打扰。接收者在 App 里给这个通道选过铃声的，以他选的为准；他自己录的、导入的铃声只在他手机上有，参数在 App 的铃声列表里长按复制，也可以直接写它在 App 里显示的名字（不分大小写，比如 \`sound=我的闹钟\`；下面对照表里的名字除外）。
 
 | 名字 | 听起来 | 时长 |
 |---|---|---|
 | \`alert_urgent\` | 紧急三连：急促三声高音 | 0.7 秒 |
 | \`alert_siren\` | 警笛：来回扫频，最抓耳 | 1.4 秒 |
 | \`alert_radar\` | 雷达：低频脉冲，稳而不燥，适合值班 | 1.0 秒 |
+| \`alert_ringer\` | 电铃：老式电铃一阵猛响，叫得醒人 | 1.5 秒 |
+| \`alert_klaxon\` | 喇叭：粗响的两声长鸣 | 1.0 秒 |
+| \`alert_whistle\` | 汽笛：一短一长两声，响亮不尖 | 1.3 秒 |
+| \`alert_morse\` | 电码：滴滴答答的电报码 | 1.3 秒 |
+| \`alert_digital\` | 电子：一串电子音飞快跳动 | 0.9 秒 |
+| \`alert_bulletin\` | 快讯：几下铜管和弦，像插播新闻 | 0.8 秒 |
+| \`alert_buzz\` | 嗡嗡：像手机在桌上震动 | 1.0 秒 |
+| \`alert_heartbeat\` | 心跳：低沉的咚咚声，一秒一拍，适合值班 | 1.5 秒 |
+| \`alert_fail\` | 出错音：两声往下沉，出错、构建失败 | 0.7 秒 |
 | \`chime_soft\` | 清铃：清脆一声，日常提醒 | 0.5 秒 |
 | \`chime_rise\` | 上行叮咚：三音上行，完成、恢复 | 0.6 秒 |
+| \`chime_bell\` | 钟声：敲一下钟，余音悠长 | 2.6 秒 |
+| \`chime_windbell\` | 风铃：几根铃管轻轻碰响 | 2.7 秒 |
+| \`chime_crystal\` | 水晶：两下清亮的玻璃声 | 1.3 秒 |
+| \`chime_marimba\` | 木琴：四个音的小句，轻快 | 1.1 秒 |
+| \`chime_harp\` | 琶音：一串拨弦往上走 | 2.0 秒 |
+| \`chime_sparkle\` | 闪烁：一把亮晶晶的高音 | 1.4 秒 |
+| \`chime_steps\` | 台阶：五个音一级级往上 | 1.5 秒 |
+| \`chime_fall\` | 下行：四个音往下走，收尾、结束 | 1.6 秒 |
+| \`chime_door\` | 门铃：叮—咚，有人找 | 2.0 秒 |
+| \`chime_success\` | 成功音：往上一跳，短促明亮 | 0.9 秒 |
+| \`chime_fanfare\` | 号声：嗒、嗒、嗒——，报喜 | 0.8 秒 |
+| \`chime_gong\` | 锣：低沉的一记，余音发暗 | 2.8 秒 |
+| \`soft_whoosh\` | 嗖：嗖的一下，像发出去了 | 0.8 秒 |
+| \`soft_night\` | 晚安：三个柔和的音慢慢往下 | 2.2 秒 |
+| \`soft_drop\` | 水滴：两滴水，很轻 | 0.5 秒 |
+| \`soft_tick\` | 滴答：几下轻巧的木块声 | 0.6 秒 |
+| \`soft_chirp\` | 鸟鸣：几声清脆的啾啾 | 0.7 秒 |
+| \`soft_flute\` | 笛音：一句短笛，悠扬 | 1.1 秒 |
 | \`default\` | 系统默认 | — |
 | \`none\` | 静音（\`silence\` \`silent\` \`mute\` 也算） | — |
 
@@ -129,13 +156,40 @@ curl https://{site}/{key} --data-urlencode "title=验证码" -d body=482913 -d t
 
 | 写的名字 | 响 |
 |---|---|
-| \`alarm\` \`newsflash\` \`telegraph\` \`typewriters\` | \`alert_urgent\` |
-| \`horn\` | \`alert_siren\` |
-| \`electronic\` \`multiwayinvitation\` \`noir\` \`shake\` \`suspense\` | \`alert_radar\` |
-| \`bell\` \`bloom\` \`chime\` \`descent\` \`glass\` \`gotosleep\` \`healthnotification\` \`mailsent\` \`newmail\` \`tiptoes\` \`update\` | \`chime_soft\` |
-| \`anticipate\` \`birdsong\` \`calypso\` \`choo\` \`fanfare\` \`ladder\` \`minuet\` \`paymentsuccess\` \`sherwoodforest\` \`spell\` | \`chime_rise\` |
+| \`alarm\` | \`alert_ringer\` |
+| \`anticipate\` | \`chime_rise\` |
+| \`bell\` | \`chime_bell\` |
+| \`birdsong\` | \`soft_chirp\` |
+| \`bloom\` | \`soft_drop\` |
+| \`calypso\` | \`chime_marimba\` |
+| \`chime\` | \`chime_windbell\` |
+| \`choo\` | \`alert_whistle\` |
+| \`descent\` | \`chime_fall\` |
+| \`electronic\` | \`alert_digital\` |
+| \`fanfare\` | \`chime_fanfare\` |
+| \`glass\` | \`chime_crystal\` |
+| \`gotosleep\` | \`soft_night\` |
+| \`healthnotification\` | \`chime_soft\` |
+| \`horn\` | \`alert_klaxon\` |
+| \`ladder\` | \`chime_steps\` |
+| \`mailsent\` | \`soft_whoosh\` |
+| \`minuet\` | \`chime_harp\` |
+| \`multiwayinvitation\` | \`chime_door\` |
+| \`newmail\` | \`chime_soft\` |
+| \`newsflash\` | \`alert_bulletin\` |
+| \`noir\` | \`chime_gong\` |
+| \`paymentsuccess\` | \`chime_success\` |
+| \`shake\` | \`alert_buzz\` |
+| \`sherwoodforest\` | \`soft_flute\` |
+| \`spell\` | \`chime_sparkle\` |
+| \`suspense\` | \`alert_heartbeat\` |
+| \`telegraph\` | \`alert_morse\` |
+| \`tiptoes\` | \`soft_tick\` |
+| \`typewriters\` | \`alert_urgent\` |
+| \`update\` | \`soft_drop\` |
 
 - 写了这两张表以外、接收者手机上也没有的名字，照样送达，响默认铃声；响应的 \`warnings\` 里会提醒一句。
+- 旧版 App 只带最早的 5 个：\`alert_urgent\` \`alert_siren\` \`alert_radar\` \`chime_soft\` \`chime_rise\`。写了别的内置铃声（包括对照表换过去的），推给旧版时换成这 5 个里最接近的那个；接收者更新 App 之后就响上表写的。
 - \`call=1\`：铃声连响约 30 秒（新版 App 在手机上把铃声接成一段长的），适合把人叫醒。和 \`repeat\` 一起用，就是每隔几分钟连响一次，直到有人点「知道了」。
 - \`soundUrl\`：给一段音频的 https 地址，新版 App 下载后当这条的铃声 —— 比如服务器给每条告警合成一句语音。caf、m4a、mp3、wav 都行，6 MB、30 秒以内；10 秒内下载不完就用 \`sound\`。只在接收者自己建的通道里生效（这个通道关了「加载图片」也不下载）；加入的群里成员不下载，响的是自己给这个群选的铃声。\`call=1\` 不受影响，群里照样连响。
 - 静默送达的消息（\`passive\`、免打扰时段、接收者静音了这个通道）一律不响，\`call\`、\`soundUrl\` 也不例外。

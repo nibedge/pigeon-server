@@ -664,29 +664,72 @@ export function isSilentSound(sound?: string): boolean {
 }
 
 /**
- * App 自带的铃声（不带 .caf 也认），和 iOS 端 SoundStore.builtins 一致。
- * 只用来判断要不要提醒发送方「没有这个铃声」，不拦推送：接收者自己录的、导入的铃声服务端不知道文件名
+ * App 自带的铃声（不带 .caf 也认），和 iOS 端 SoundStore.builtins 一致、顺序也一样：告警类、提示类、轻柔类。
+ * 只用来判断要不要提醒发送方「没有这个铃声」，不拦推送：接收者自己录的、导入的铃声服务端不知道文件名。
+ * 写在一行里：iOS 的测试（ios/Tests）按这一行读出来和 App 的表对照
  */
-export const BUILTIN_SOUNDS = ["alert_urgent", "alert_siren", "alert_radar", "chime_soft", "chime_rise"] as const;
+export const BUILTIN_SOUNDS = ["alert_urgent", "alert_siren", "alert_radar", "alert_ringer", "alert_klaxon", "alert_whistle", "alert_morse", "alert_digital", "alert_bulletin", "alert_buzz", "alert_heartbeat", "alert_fail", "chime_soft", "chime_rise", "chime_bell", "chime_windbell", "chime_crystal", "chime_marimba", "chime_harp", "chime_sparkle", "chime_steps", "chime_fall", "chime_door", "chime_success", "chime_fanfare", "chime_gong", "soft_whoosh", "soft_night", "soft_drop", "soft_tick", "soft_chirp", "soft_flute"] as const;
 
 type BuiltinSound = (typeof BUILTIN_SOUNDS)[number];
 
 /**
  * 别的 iOS 推送工具常写的铃声名 → 听起来最接近的内置铃声。从那边迁过来的脚本照旧写 sound=bell、sound=alarm.caf，
  * 原先手机上没有这个文件，只能响默认铃声，还收到一句「没有这个铃声」。
- * 按听感归类：闹铃、喇叭、电报这类急促响亮的归到告警，提示音、短旋律归到清铃、上行叮咚。
+ * 按名字的意思找最像的：闹铃归电铃、喇叭归喇叭、电报归电码……尽量一个名字一个铃声，
+ * 不同的名字原先响的就是不同的声音，换过来也该听得出区别。只有几个泛泛的提示音名字合用清铃、水滴。
  * 不在表里的照旧原样下发（接收者自己录的、导入的铃声服务端不知道文件名）
  */
 const SOUND_ALIASES = new Map<string, BuiltinSound>([
-  ["alarm", "alert_urgent"], ["newsflash", "alert_urgent"], ["telegraph", "alert_urgent"], ["typewriters", "alert_urgent"],
-  ["horn", "alert_siren"],
-  ["electronic", "alert_radar"], ["multiwayinvitation", "alert_radar"], ["noir", "alert_radar"], ["shake", "alert_radar"], ["suspense", "alert_radar"],
-  ["bell", "chime_soft"], ["bloom", "chime_soft"], ["chime", "chime_soft"], ["descent", "chime_soft"], ["glass", "chime_soft"],
-  ["gotosleep", "chime_soft"], ["healthnotification", "chime_soft"], ["mailsent", "chime_soft"], ["newmail", "chime_soft"],
-  ["tiptoes", "chime_soft"], ["update", "chime_soft"],
-  ["anticipate", "chime_rise"], ["birdsong", "chime_rise"], ["calypso", "chime_rise"], ["choo", "chime_rise"], ["fanfare", "chime_rise"],
-  ["ladder", "chime_rise"], ["minuet", "chime_rise"], ["paymentsuccess", "chime_rise"], ["sherwoodforest", "chime_rise"], ["spell", "chime_rise"],
+  ["alarm", "alert_ringer"], ["horn", "alert_klaxon"], ["choo", "alert_whistle"], ["telegraph", "alert_morse"],
+  ["electronic", "alert_digital"], ["newsflash", "alert_bulletin"], ["shake", "alert_buzz"], ["suspense", "alert_heartbeat"],
+  ["typewriters", "alert_urgent"],
+  ["bell", "chime_bell"], ["chime", "chime_windbell"], ["glass", "chime_crystal"], ["calypso", "chime_marimba"],
+  ["minuet", "chime_harp"], ["spell", "chime_sparkle"], ["ladder", "chime_steps"], ["descent", "chime_fall"],
+  ["multiwayinvitation", "chime_door"], ["paymentsuccess", "chime_success"], ["fanfare", "chime_fanfare"], ["noir", "chime_gong"],
+  ["anticipate", "chime_rise"], ["healthnotification", "chime_soft"], ["newmail", "chime_soft"],
+  ["mailsent", "soft_whoosh"], ["gotosleep", "soft_night"], ["bloom", "soft_drop"], ["update", "soft_drop"],
+  ["tiptoes", "soft_tick"], ["birdsong", "soft_chirp"], ["sherwoodforest", "soft_flute"],
 ]);
+
+/** 1.1 (155) 及更早的 App 里只有这 5 个内置铃声 */
+type FirstSound = "alert_urgent" | "alert_siren" | "alert_radar" | "chime_soft" | "chime_rise";
+
+/**
+ * 后加的内置铃声 → 最早那 5 个里听起来最接近的。推给还没更新的旧版 App 时换上（见 soundForDevice）：
+ * 它手机上没有新铃声的文件，原样推过去只会响默认声 —— 别家铃声名换过来的、文档里写的 sound=chime_bell、
+ * 群主设的通道默认铃声都一样，发送方还收不到「没有这个铃声」的提醒。
+ * 写成 Record：BUILTIN_SOUNDS 里再加一个，这里不跟着加就过不了类型检查
+ */
+const FOR_OLD_APP: Record<Exclude<BuiltinSound, FirstSound>, FirstSound> = {
+  alert_ringer: "alert_urgent", alert_klaxon: "alert_siren", alert_whistle: "alert_siren", alert_morse: "alert_urgent",
+  alert_digital: "alert_radar", alert_bulletin: "alert_urgent", alert_buzz: "alert_radar", alert_heartbeat: "alert_radar",
+  alert_fail: "alert_radar",
+  chime_bell: "chime_soft", chime_windbell: "chime_soft", chime_crystal: "chime_soft", chime_marimba: "chime_rise",
+  chime_harp: "chime_rise", chime_sparkle: "chime_rise", chime_steps: "chime_rise", chime_fall: "chime_soft",
+  chime_door: "chime_soft", chime_success: "chime_rise", chime_fanfare: "chime_rise", chime_gong: "chime_soft",
+  soft_whoosh: "chime_soft", soft_night: "chime_soft", soft_drop: "chime_soft", soft_tick: "chime_soft",
+  soft_chirp: "chime_rise", soft_flute: "chime_rise",
+};
+const OLD_APP_SOUNDS = new Map<string, FirstSound>(Object.entries(FOR_OLD_APP));
+
+/**
+ * 推给这台设备的 aps.sound：旧版 App 没有的内置铃声换成它有的、最接近的那个（带 .caf），别的原样。
+ * 带这些新铃声的 App 和认得到期撤回的是同一版：登记时报了 expiry 的就有这些文件（见 knowsExpiry）。
+ * 换上的名字最多长一个字节，在 PAYLOAD_BUDGET 留的余量里
+ */
+export function soundForDevice(sound: unknown, device: Pick<Device, "supports">): unknown {
+  if (typeof sound !== "string" || knowsExpiry(device)) return sound;
+  const older = OLD_APP_SOUNDS.get(soundName(sound));
+  return older ? `${older}.caf` : sound;
+}
+
+/** 推给这台设备的 payload：铃声要换（见 soundForDevice）才另复制一份，其余设备共用同一份 */
+function payloadForDevice(payload: Record<string, unknown>, device: Device): Record<string, unknown> {
+  const aps = payload.aps as Record<string, unknown> | undefined;
+  if (!aps) return payload;
+  const sound = soundForDevice(aps.sound, device);
+  return sound === aps.sound ? payload : { ...payload, aps: { ...aps, sound } };
+}
 
 /** 铃声名去掉首尾空白、.caf，统一小写：服务端只拿它来比对 */
 function soundName(sound: string): string {
@@ -1107,8 +1150,9 @@ async function fanOut(
   // APNs 早先报过失效的 token 立了墓碑、还挂在账号上（等本人来访才摘，见 recordPushOutcome），这里跳过
   const dead = await deadTokens(env, targets.map((t) => t.device));
   if (dead.size > 0) targets = targets.filter((t) => !dead.has(t.device.token));
+  // 旧版 App 没有的内置铃声，推给它时换成它有的（见 soundForDevice）
   const results = await Promise.all(
-    targets.map((t) => pushToDevice(env, t.device, payload, headers)),
+    targets.map((t) => pushToDevice(env, t.device, payloadForDevice(payload, t.device), headers)),
   );
   const deadByAccount = new Map<string, string[]>();
   results.forEach((result, i) => {
@@ -2401,7 +2445,10 @@ function expiryKey(channelId: string, messageId: string): string {
   return `${EXPIRE}${channelId}:${messageId}`;
 }
 
-/** 这台设备认得到期撤回（登记时报了 expiry，见 routes/account.ts DEVICE_FEATURES） */
+/**
+ * 这台设备认得到期撤回（登记时报了 expiry，见 routes/account.ts DEVICE_FEATURES）。
+ * 报了它的是 1.1 (155) 之后的新版 App，也就带着全部 32 个内置铃声（soundForDevice 靠它分）
+ */
 export function knowsExpiry(device: Pick<Device, "supports">): boolean {
   return device.supports?.includes("expiry") === true;
 }
